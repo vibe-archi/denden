@@ -202,9 +202,14 @@ impl State {
         let m: Map<String, Value> = self.wakes.iter().map(|(k, w)| (k.clone(), w.to_json())).collect();
         let _ = write_json(&home().join("wakes.json"), &Value::Object(m));
     }
-    /// The channel and denden a conversation holds.
-    pub fn held(&self, conv: &str) -> Option<(String, String)> {
-        self.convs.get(conv).filter(|c| c.attached() && self.chans.contains_key(&c.cid)).map(|c| (c.cid.clone(), c.denden.clone()))
+    /// The channels a conversation is attached to, with its denden in each (the first attached
+    /// first): usually one, several when its user asked (design 4.14).
+    pub fn held(&self, conv: &str) -> Vec<(String, String)> {
+        self.convs.get(conv).map(|c| c.held()).unwrap_or_default().into_iter().filter(|(cid, _)| self.chans.contains_key(cid)).collect()
+    }
+    /// This machine's name for channel `cid`.
+    pub fn label(&self, cid: &str) -> String {
+        self.chans.get(cid).map(|c| c.ch.label()).unwrap_or_default()
     }
     pub fn listening(&self, conv: &str) -> bool {
         self.watchers.iter().any(|w| w.conv == conv)
@@ -249,7 +254,7 @@ impl State {
     /// The same notice to every attached denden of a channel but `skip` (the one it is about).
     pub fn note_others(&mut self, cid: &str, skip: &str, text: &str, alert: bool, quiet: bool) {
         self.record_note(cid, "", text, alert, true, Some("event"));
-        let dendens: Vec<String> = self.convs.attached().filter(|c| c.cid == cid && c.denden != skip).map(|c| c.denden.clone()).collect();
+        let dendens: Vec<String> = self.convs.dendens_in(cid).into_iter().filter(|d| d != skip).collect();
         for d in dendens {
             self.record_note(cid, &d, text, alert, quiet, Some("shared"));
         }
@@ -290,42 +295,90 @@ fn item(c: &Chan, m: &Value, now: u64) -> Value {
                 v["reText"] = json!(s(q, "text").chars().take(120).collect::<String>());
             }
         }
-    } else if truthy(m.get("alert")) {
-        v["alert"] = json!(true);
+    } else {
+        if truthy(m.get("alert")) {
+            v["alert"] = json!(true);
+        }
+        // About the conversation itself, not about one of its channels.
+        if truthy(m.get("own")) {
+            v["own"] = json!(true);
+        }
     }
     v
 }
 
-/// The unread records of a conversation's denden, as items.
-fn unread_items(st: &State, conv: &str) -> Vec<Value> {
-    let Some((cid, d)) = st.held(conv) else { return Vec::new() };
-    let c = &st.chans[&cid];
+/// An item as the conversation of denden `d` gets it: whose it is, in which channel, and whether
+/// the conversation is in several (every name then shows with its channel).
+fn mine(mut v: Value, c: &Chan, d: &str, multi: bool) -> Value {
+    v["me"] = json!(d);
+    v["chan"] = json!(c.ch.label());
+    if multi {
+        v["multi"] = json!(true);
+    }
+    v
+}
+
+/// "a", "a and b", "a, b and c".
+fn and_list(v: &[String]) -> String {
+    join_list(v, "and")
+}
+fn or_list(v: &[String]) -> String {
+    join_list(v, "or")
+}
+fn join_list(v: &[String], word: &str) -> String {
+    match v.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} {word} {last}", rest.join(", ")),
+        _ => v.join(""),
+    }
+}
+
+/// The unread records of a conversation's denden, each with its channel folder, in the order
+/// they arrived.
+fn unread_items(st: &State, conv: &str) -> Vec<(String, Value)> {
+    let held = st.held(conv);
+    let multi = held.len() > 1;
     let now = now_ms();
-    c.ch.log.unread(&d).into_iter().map(|m| item(c, m, now)).collect()
+    let mut items = Vec::new();
+    for (cid, d) in &held {
+        let c = &st.chans[cid];
+        items.extend(c.ch.log.unread(d).into_iter().map(|m| (cid.clone(), mine(item(c, m, now), c, d, multi))));
+    }
+    items.sort_by_key(|(_, i)| u(i, "at"));
+    items
 }
 
 /// Hands every unread record to the conversation and marks it read (unless `peek`).
 fn take_unread(st: &mut State, conv: &str, peek: bool) -> Vec<Value> {
     let items = unread_items(st, conv);
     if !peek && !items.is_empty() {
-        mark_read(st, conv, &items.iter().map(seq_of).collect::<Vec<_>>());
+        mark_read(st, conv, &items.iter().map(|(cid, i)| (cid.clone(), seq_of(i))).collect::<Vec<_>>());
     }
-    items
+    items.into_iter().map(|(_, i)| i).collect()
 }
 
-fn mark_read(st: &mut State, conv: &str, seqs: &[u64]) {
-    let Some((cid, d)) = st.held(conv) else { return };
-    if let Some(c) = st.chans.get_mut(&cid) {
-        c.ch.mark_read(&d, seqs);
-    }
-    if let Some(&max) = seqs.iter().max() {
-        st.wakes.entry(conv.to_string()).or_default().handed(max);
+/// Marks records read, each given with its channel folder.
+fn mark_read(st: &mut State, conv: &str, seqs: &[(String, u64)]) {
+    for (cid, d) in st.held(conv) {
+        let here: Vec<u64> = seqs.iter().filter(|(c, _)| *c == cid).map(|(_, q)| *q).collect();
+        let Some(&max) = here.iter().max() else { continue };
+        if let Some(c) = st.chans.get_mut(&cid) {
+            c.ch.mark_read(&d, &here);
+        }
+        st.wakes.entry(conv.to_string()).or_default().handed(&cid, max);
     }
 }
 
 fn unread_for_wake(st: &State, conv: &str) -> Vec<Unread> {
-    let Some((cid, d)) = st.held(conv) else { return Vec::new() };
-    st.chans[&cid].ch.log.unread(&d).into_iter().filter(|m| !truthy(m.get("quiet"))).map(|m| Unread { seq: seq_of(m), at: u(m, "at"), from: s(m, "from").to_string() }).collect()
+    let held = st.held(conv);
+    let multi = held.len() > 1;
+    let mut out = Vec::new();
+    for (cid, d) in &held {
+        let c = &st.chans[cid];
+        // The sender as the conversation is shown it: with its channel when it is in several.
+        let from = |m: &Value| if multi && !s(m, "from").is_empty() { format!("{}@{}", s(m, "from"), c.ch.label()) } else { s(m, "from").to_string() };
+        out.extend(c.ch.log.unread(d).into_iter().filter(|m| !truthy(m.get("quiet"))).map(|m| Unread { chan: cid.clone(), seq: seq_of(m), at: u(m, "at"), from: from(m) }));
+    }
+    out
 }
 
 const SPENT: &str = "wake-up limit reached";
@@ -361,13 +414,15 @@ pub fn notify(st: &mut State) {
         let unread = unread_for_wake(st, &conv);
         let decision = st.wakes.entry(conv.clone()).or_default().decide(now, &unread, c.wakes, false);
         let lines: Vec<String> = match decision {
-            Decision::Wake { upto, .. } => {
+            Decision::Wake { .. } => {
                 // Everything unread goes, quiet notices included: the agent is awake anyway. Marked
                 // read once the listener has written them out (POST /read).
-                let items: Vec<Value> = unread_items(st, &conv).into_iter().filter(|i| seq_of(i) <= upto || i.get("kind") == Some(&json!("note"))).collect();
-                let upto = items.iter().map(seq_of).max().unwrap_or(upto);
-                st.wakes.entry(conv.clone()).or_default().handed(upto);
-                items.iter().map(|i| i.to_string()).collect()
+                let items = unread_items(st, &conv);
+                let w = st.wakes.entry(conv.clone()).or_default();
+                for (cid, i) in &items {
+                    w.handed(cid, seq_of(i));
+                }
+                items.iter().map(|(_, i)| i.to_string()).collect()
             }
             Decision::Spent { first: true } => vec![json!({ "kind": "note", "text": spent_text(&c), "spent": true }).to_string()],
             _ => continue,
@@ -396,9 +451,9 @@ fn codex_tick(shared: &Shared) {
         let mut jobs = Vec::new();
         for c in convs {
             let unread = unread_for_wake(&st, &c.key);
-            let late = unread_items(&st, &c.key).iter().filter(|i| truthy(i.get("late"))).count();
+            let late = unread_items(&st, &c.key).iter().filter(|(_, i)| truthy(i.get("late"))).count();
             let w = st.wakes.entry(c.key.clone()).or_default();
-            let prev = w.notified;
+            let prev = w.notified.clone();
             match w.decide(now, &unread, c.wakes, true) {
                 Decision::Wake { n, senders, .. } => match w.codex.clone().or_else(|| codex::find_codex().map(|b| b.argv)) {
                     Some(argv) => jobs.push((c.key.clone(), c.id().to_string(), argv, codex::notice(n, &senders, late), prev)),
@@ -408,8 +463,10 @@ fn codex_tick(shared: &Shared) {
                     }
                 },
                 Decision::Spent { first: true } => {
-                    let (cid, d, text) = (c.cid.clone(), c.denden.clone(), spent_text(&c));
-                    st.note(&cid, &d, &text, false, true);
+                    // The budget is the conversation's: said once, through its first channel.
+                    if let Some((cid, d)) = st.held(&c.key).into_iter().next() {
+                        st.record_note(&cid, &d, &spent_text(&c), false, true, Some("own"));
+                    }
                     log!("{}: {SPENT}", c.key);
                 }
                 _ => {}
@@ -448,74 +505,146 @@ fn codex_tick(shared: &Shared) {
 
 // ---------- messages ----------
 
-/// Splits what the user typed as recipients: one name, a comma list, or `all`.
-fn recipients(to: &str) -> Result<Option<Vec<String>>, String> {
-    let to = to.trim().trim_start_matches('@').to_lowercase();
-    if is_broadcast(&to) {
-        return Ok(None);
-    }
-    let mut list: Vec<String> = Vec::new();
-    for n in to.split([',', ' ']).map(|n| n.trim().trim_start_matches('@')).filter(|n| !n.is_empty()) {
+/// Splits what the user typed as recipients: one name, a comma list, or `all`, and the channel when
+/// one is written (`back@vibedoc-chan`; once is enough for a list, `api,stress@infra-chan`).
+fn recipients(to: &str) -> Result<(Option<Vec<String>>, Option<String>), String> {
+    let to = to.trim().to_lowercase();
+    let (mut list, mut all, mut chan): (Vec<String>, bool, Option<String>) = (Vec::new(), false, None);
+    for t in to.split([',', ' ']).map(|t| t.trim().trim_start_matches('@')).filter(|t| !t.is_empty()) {
+        // What comes before the first @ is the name: a denden name cannot hold one.
+        let (n, c) = t.split_once('@').map_or((t, None), |(n, c)| (n, Some(c)));
+        if let Some(c) = c {
+            if !valid_name(c) {
+                return Err(format!("\"{c}\" is not a channel name"));
+            }
+            if chan.as_deref().is_some_and(|x| x != c) {
+                return Err("a message stays in one channel: send one per channel".into());
+            }
+            chan = Some(c.to_string());
+        }
         if is_broadcast(n) {
-            return Err("`all` goes alone: it already means the whole channel".into());
-        }
-        if !valid_name(n) {
+            all = true;
+        } else if !valid_name(n) {
             return Err(format!("\"{n}\" is not a denden name"));
-        }
-        if !list.iter().any(|x| x == n) {
+        } else if !list.iter().any(|x| x == n) {
             list.push(n.to_string());
         }
     }
-    if list.is_empty() {
-        return Err("no recipient".into());
+    match (all, list.is_empty()) {
+        (true, true) => Ok((None, chan)),
+        (true, false) => Err("`all` goes alone: it already means the whole channel".into()),
+        (false, true) => Err("no recipient".into()),
+        (false, false) => Ok((Some(list), chan)),
     }
-    Ok(Some(list))
+}
+
+/// Why denden `n` cannot be written to in channel `c` by its denden `own`, if so.
+fn unreachable(c: &Chan, own: &str, n: &str) -> Option<String> {
+    if n == own {
+        return Some("that is you".into());
+    }
+    match c.ch.names.get(n) {
+        None => Some(format!("no denden called {n} in {}", c.ch.label())),
+        Some(nc) if !nc.active() => Some(format!("{n} was deleted")),
+        Some(nc) if nc.k != c.ch.me && c.ch.members.blocked.contains_key(&nc.k) => Some(format!("{n} is on a machine you blocked")),
+        Some(_) => None,
+    }
+}
+
+/// The channel a message goes to, among those of its conversation (`held`): the one written, its
+/// only one, or the only one that has every name; several that do are listed, and nothing is sent
+/// (design 7.1). `to`: the names, None for the whole channel.
+fn channel_for(st: &State, held: &[(String, String)], to: Option<&[String]>, written: Option<&str>) -> Result<String, Value> {
+    let labels: Vec<String> = held.iter().map(|(cid, _)| st.label(cid)).collect();
+    if let Some(l) = written {
+        let found = held.iter().find(|(cid, _)| st.label(cid) == l).map(|(cid, _)| cid.clone());
+        return found.ok_or_else(|| api_err(format!("this conversation is not attached to a channel called {l} · it is in {}", and_list(&labels))));
+    }
+    if held.len() == 1 {
+        return Ok(held[0].0.clone());
+    }
+    let choose = |what: &str, among: &[String]| format!("say which one: {}", or_list(&among.iter().map(|l| format!("{what}@{l}")).collect::<Vec<_>>()));
+    let Some(list) = to else {
+        return Err(which(format!("all needs its channel · nothing sent · {}", choose("all", &labels))));
+    };
+    let fits: Vec<&(String, String)> = held.iter().filter(|(cid, own)| list.iter().all(|n| unreachable(&st.chans[cid], own, n).is_none())).collect();
+    match fits.len() {
+        1 => Ok(fits[0].0.clone()),
+        0 => {
+            for n in list {
+                let why: Vec<String> = held.iter().filter_map(|(cid, own)| unreachable(&st.chans[cid], own, n)).collect();
+                if why.len() == held.len() {
+                    // In none of its channels: the reason that says most.
+                    let unknown = format!("no denden called {n} in ");
+                    return Err(api_err(why.iter().find(|w| !w.starts_with(&unknown)).cloned().unwrap_or_else(|| format!("{unknown}{}", or_list(&labels)))));
+                }
+            }
+            Err(api_err(format!("{} are not in one channel · nothing sent · a message stays in one channel: send one per channel", list.join(", "))))
+        }
+        _ => {
+            let among: Vec<String> = fits.iter().map(|(cid, _)| st.label(cid)).collect();
+            let ins: Vec<String> = among.iter().map(|l| format!("in {l}")).collect();
+            let verb = if list.len() == 1 { "is" } else { "are" };
+            Err(which(format!("{} {verb} {} · nothing sent · {}", list.join(", "), and_list(&ins), choose(&list.join(","), &among))))
+        }
+    }
 }
 
 /// Sends from the denden of `conv`. Returns what was delivered, queued or refused.
-async fn send(shared: &Shared, b: &Value) -> Result<Value, String> {
+async fn send(shared: &Shared, b: &Value) -> Result<Value, Value> {
     let conv = s(b, "conv").to_string();
     let text = s(b, "text").trim_end().to_string();
     if text.is_empty() {
-        return Err("empty message".into());
+        return Err(api_err("empty message"));
     }
     if js_len(&text) > MAX_TEXT {
-        return Err(format!("message too long (max {MAX_TEXT} characters)"));
+        return Err(api_err(format!("message too long (max {MAX_TEXT} characters)")));
     }
     let secrets = find_secrets(&text);
     if !secrets.is_empty() && !truthy(b.get("force")) {
-        return Err(format!("blocked: the message seems to contain {}. Remove it; resend with --force only if your user explicitly approved sending it.", secrets.join(", ")));
+        return Err(api_err(format!("blocked: the message seems to contain {}. Remove it; resend with --force only if your user explicitly approved sending it.", secrets.join(", "))));
     }
     let id = random_hex(6);
     let (waits, out) = {
         let mut st = shared.lock().unwrap();
         st.last_active = now_ms();
-        let Some((cid, from)) = st.held(&conv) else { return Err("this conversation is not attached to a denden: /denden:im join <channel> as <name>".into()) };
-        {
-            let c = &st.chans[&cid];
-            if c.ch.names.owner(&from) != Some(c.ch.me.as_str()) {
-                return Err(format!("{from} belongs to another machine now: choose another name with /denden:im join {} as <name>", c.ch.label()));
-            }
+        let held = st.held(&conv);
+        if held.is_empty() {
+            return Err(api_err("this conversation is not attached to a denden: /denden:im join <channel> as <name>"));
         }
+        let multi = held.len() > 1;
         let mut ask = truthy(b.get("ask"));
         let mut re: Option<String> = None;
-        let to: Option<Vec<String>> = if let Some(rid) = b.get("re").and_then(Value::as_str) {
-            // A reply: to whoever asked, once, and only when they asked for an answer.
-            let c = &st.chans[&cid];
-            let q = c.ch.log.messages.iter().rev().find(|m| s(m, "id") == rid && s(m, "dir") == "in" && s(m, "d") == from).cloned();
-            let Some(q) = q else { return Err(format!("no message #{rid} received by {from}")) };
+        let (cid, from, to): (String, String, Option<Vec<String>>) = if let Some(rid) = b.get("re").and_then(Value::as_str) {
+            // A reply: to whoever asked, once, and only when they asked for an answer. It goes
+            // where the question came from, whatever the number of channels.
+            let asked = |cid: &String, d: &String| st.chans[cid].ch.log.messages.iter().rev().find(|m| s(m, "id") == rid && s(m, "dir") == "in" && s(m, "d") == d).cloned();
+            let q = held.iter().filter_map(|(cid, d)| asked(cid, d).map(|q| (cid.clone(), d.clone(), q))).max_by_key(|(_, _, q)| u(q, "at"));
+            let Some((cid, from, q)) = q else {
+                let who = if multi { "this conversation".to_string() } else { held[0].1.clone() };
+                return Err(api_err(format!("no message #{rid} received by {who}")));
+            };
             if !truthy(q.get("ask")) {
-                return Err(format!("#{rid} did not ask for a reply: it needs none"));
+                return Err(api_err(format!("#{rid} did not ask for a reply: it needs none")));
             }
-            if c.ch.log.messages.iter().any(|m| s(m, "dir") == "out" && s(m, "re") == rid) {
-                return Err(format!("#{rid} has been answered already"));
+            if st.chans[&cid].ch.log.messages.iter().any(|m| s(m, "dir") == "out" && s(m, "re") == rid) {
+                return Err(api_err(format!("#{rid} has been answered already")));
             }
             ask = false;
             re = Some(rid.to_string());
-            Some(vec![s(&q, "from").to_string()])
+            (cid, from, Some(vec![s(&q, "from").to_string()]))
         } else {
-            recipients(s(b, "to"))?
+            let (to, written) = recipients(s(b, "to")).map_err(api_err)?;
+            let cid = channel_for(&st, &held, to.as_deref(), written.as_deref())?;
+            let from = held.iter().find(|(c, _)| *c == cid).map(|(_, d)| d.clone()).unwrap_or_default();
+            (cid, from, to)
         };
+        {
+            let c = &st.chans[&cid];
+            if c.ch.names.owner(&from) != Some(c.ch.me.as_str()) {
+                return Err(api_err(format!("{from} belongs to another machine now: choose another name with /denden:im join {} as <name>", c.ch.label())));
+            }
+        }
         let c = st.chans.get(&cid).unwrap();
         let me = c.ch.me.clone();
         // Who gets it, by machine.
@@ -530,15 +659,13 @@ async fn send(shared: &Shared, b: &Value) -> Result<Value, String> {
             }
             Some(list) => {
                 for n in list {
-                    if *n == from {
-                        return Err("that is you".into());
+                    if let Some(why) = unreachable(c, &from, n) {
+                        return Err(api_err(why));
                     }
                     match c.ch.names.get(n) {
-                        None => return Err(format!("no denden called {n} in {}", c.ch.label())),
-                        Some(nc) if !nc.active() => return Err(format!("{n} was deleted")),
                         Some(nc) if nc.k == me => local.push(n.clone()),
-                        Some(nc) if c.ch.members.blocked.contains_key(&nc.k) => return Err(format!("{n} is on a machine you blocked")),
                         Some(nc) => by_machine.entry(nc.k.clone()).or_default().push(n.clone()),
+                        None => {}
                     }
                 }
             }
@@ -605,7 +732,7 @@ async fn send(shared: &Shared, b: &Value) -> Result<Value, String> {
         let waits: Vec<(String, String, Vec<String>, Option<oneshot::Receiver<AckResult>>)> = waits.into_iter().map(|(k, n, rx)| (names_of(&k), k, n, rx)).collect();
         // For the whole channel: how many denden it reaches.
         let count = st.chans[&cid].ch.names.map.values().filter(|n| n.active() && n.n != from && !st.chans[&cid].ch.members.blocked.contains_key(&n.k)).count();
-        (waits, json!({ "id": id, "from": from, "to": to_v, "local": local, "ask": ask, "re": re, "count": count }))
+        (waits, json!({ "id": id, "from": from, "to": to_v, "local": local, "ask": ask, "re": re, "count": count, "chan": st.label(&cid), "multi": multi }))
     };
     let mut delivered: Vec<Value> = Vec::new();
     let mut queued: Vec<Value> = Vec::new();
@@ -660,6 +787,11 @@ fn expire_outbox(st: &mut State) {
 fn api_err(msg: impl Into<String>) -> Value {
     json!({ "error": msg.into() })
 }
+/// Nothing was done because several channels fit: the text lists them, and is shown as
+/// information, not as an error.
+fn which(msg: impl Into<String>) -> Value {
+    need("which", msg, json!({}))
+}
 fn need(what: &str, msg: impl Into<String>, extra: Value) -> Value {
     let mut v = json!({ "error": msg.into(), "need": what });
     if let Value::Object(m) = extra {
@@ -670,17 +802,77 @@ fn need(what: &str, msg: impl Into<String>, extra: Value) -> Value {
     v
 }
 
-/// The channel status a conversation sees.
-fn conv_status(st: &State, conv: &str) -> Value {
-    let Some(c) = st.convs.get(conv) else { return json!({ "attached": false }) };
-    let Some((cid, d)) = st.held(conv) else { return json!({ "attached": false, "auto": c.auto, "wakes": c.wakes, "paused": c.paused }) };
-    let ch = &st.chans[&cid];
+/// One channel of a conversation, as its status shows it.
+fn chan_status(st: &State, cid: &str, d: &str) -> Value {
+    let ch = &st.chans[cid];
     let online: Vec<String> = ch.ch.names.map.values().filter(|n| n.active() && n.n != d && (n.k == ch.ch.me || ch.peers.contains_key(&n.k)) && n.on).map(|n| n.n.clone()).collect();
     json!({
-        "attached": true, "label": ch.ch.label(), "denden": d, "machine": ch.ch.machine(), "member": ch.ch.is_member(),
-        "auto": c.auto, "wakes": c.wakes, "paused": c.paused, "online": online, "unread": ch.ch.log.unread(&d).len(),
-        "role": ch.ch.names.get(&d).map(|n| n.role.clone()).unwrap_or_default(), "listening": st.listening(conv),
+        "label": ch.ch.label(), "denden": d, "machine": ch.ch.machine(), "member": ch.ch.is_member(), "online": online,
+        "unread": ch.ch.log.unread(d).len(), "role": ch.ch.names.get(d).map(|n| n.role.clone()).unwrap_or_default(),
     })
+}
+
+/// The status a conversation sees: its settings, its first channel, and every channel it is in
+/// (`channels`).
+fn conv_status(st: &State, conv: &str) -> Value {
+    conv_status_at(st, conv, None)
+}
+
+/// The same, with channel `at` in front (the one a command just worked on).
+fn conv_status_at(st: &State, conv: &str, at: Option<&str>) -> Value {
+    let Some(c) = st.convs.get(conv) else { return json!({ "attached": false }) };
+    let held = st.held(conv);
+    let front = held.iter().find(|(cid, _)| Some(cid.as_str()) == at).or(held.first());
+    let mut v = match front {
+        Some((cid, d)) => chan_status(st, cid, d),
+        None => json!({}),
+    };
+    v["attached"] = json!(!held.is_empty());
+    v["auto"] = json!(c.auto);
+    v["wakes"] = json!(c.wakes);
+    v["paused"] = json!(c.paused);
+    if !held.is_empty() {
+        v["listening"] = json!(st.listening(conv));
+        v["channels"] = held.iter().map(|(cid, d)| chan_status(st, cid, d)).collect();
+    }
+    v
+}
+
+/// The channel a command works on: the one written (`label`); else the conversation's own when it
+/// has one only, or the only one of them for which `has` holds. Several: none is touched, and
+/// they are listed (`subject` is in ..., `cmd` for each). None: `none` says so.
+fn channel_of(st: &State, conv: &str, label: &str, has: impl Fn(&Chan) -> bool, subject: &str, cmd: impl Fn(&str) -> String, none: impl Fn(&str) -> String) -> Result<String, Value> {
+    if !label.is_empty() {
+        return st.cid_by_label(label).ok_or_else(|| api_err(format!("this machine is not in a channel called {label}")));
+    }
+    let held = st.held(conv);
+    match held.len() {
+        0 => Err(api_err("which channel? run this from a conversation attached to it, or name it")),
+        1 => Ok(held[0].0.clone()),
+        _ => {
+            let fits: Vec<&String> = held.iter().map(|(cid, _)| cid).filter(|cid| has(&st.chans[*cid])).collect();
+            let labels = |cids: &[&String]| cids.iter().map(|cid| st.label(cid)).collect::<Vec<_>>();
+            match fits.len() {
+                1 => Ok(fits[0].clone()),
+                0 => Err(api_err(none(&or_list(&labels(&held.iter().map(|(cid, _)| cid).collect::<Vec<_>>()))))),
+                _ => {
+                    let among = labels(&fits);
+                    let ins: Vec<String> = among.iter().map(|l| format!("in {l}")).collect();
+                    let cmds: Vec<String> = among.iter().map(|l| cmd(l)).collect();
+                    Err(which(format!("{subject} is {} · nothing done · say which one: {}", and_list(&ins), or_list(&cmds))))
+                }
+            }
+        }
+    }
+}
+
+/// `name@channel`, as a command takes it: the name, and the channel if one is written.
+fn name_and_channel(what: &str) -> (String, String) {
+    let what = what.trim().trim_start_matches('@').to_lowercase();
+    match what.split_once('@') {
+        Some((n, c)) => (n.to_string(), c.to_string()),
+        None => (what, String::new()),
+    }
 }
 
 fn start_channel(shared: &Shared, ch: Channel) {
@@ -790,10 +982,12 @@ fn attach(shared: &Shared, b: &Value) -> Value {
             return need("move", format!("{name} is attached to {}. Move it here, or choose another name for this conversation?", h.describe(now)), json!({ "holder": h.key }));
         }
     }
-    // This conversation leaves the denden it held.
-    if let Some((old_cid, old_d)) = st.held(&conv).filter(|(c, d)| !(*c == cid && *d == name)) {
-        st.convs.detach(&conv);
-        st.update_name(&old_cid, &old_d, |n| n.on = false);
+    // This conversation leaves the denden it had in this channel under another name. It keeps
+    // the other channels it is in: only `detach` leaves one.
+    for (old_cid, old_d) in &st.held(&conv) {
+        if *old_cid == cid && *old_d != name {
+            st.update_name(old_cid, old_d, |n| n.on = false);
+        }
     }
     let app = conv.split(':').next().unwrap_or("").to_string();
     let previous = st.convs.attach(&conv, &cid, &name, now);
@@ -812,18 +1006,19 @@ fn attach(shared: &Shared, b: &Value) -> Value {
         n.app = app.clone();
     });
     if let Some(w) = st.wakes.get_mut(&conv) {
-        w.notified = 0;
+        w.notified.clear();
     }
     let mut moved = Value::Null;
     if let Some(p) = &previous {
         moved = json!(p.describe(now));
         let here = st.convs.get(&conv).map(|c| c.describe(now)).unwrap_or_default();
-        // Its listener, if any, is told and stops.
-        let line = json!({ "kind": "note", "text": format!("{name} was moved to {here} · this conversation is no longer attached to {label}"), "detached": true }).to_string();
+        // Its listener, if any, is told, and stops unless that conversation has other channels.
+        let stays = !st.held(&p.key).is_empty();
+        let line = json!({ "kind": "note", "text": format!("{name} was moved to {here} · this conversation is no longer attached to {label}"), "detached": !stays }).to_string();
         st.watchers.retain(|w| {
             if w.conv == p.key {
                 let _ = w.tx.send(format!("{line}\n"));
-                false
+                stays
             } else {
                 true
             }
@@ -839,37 +1034,66 @@ fn attach(shared: &Shared, b: &Value) -> Value {
     }
     st.save_convs();
     st.save_wakes();
-    let mut out = conv_status(&st, &conv);
+    let mut out = conv_status_at(&st, &conv, Some(&cid));
     out["moved"] = moved;
     out["new"] = json!(fresh);
+    // It is in other channels too.
+    out["also"] = json!(st.held(&conv).len() > 1);
     out
 }
 
+/// Detaches a conversation: from its channel, from the one named, or from all of them (`all`).
+/// In several channels with none named, the user says which.
 fn detach(st: &mut State, b: &Value) -> Value {
     let conv = s(b, "conv");
-    let Some((cid, d)) = st.held(conv) else { return api_err("this conversation is not attached to a denden") };
-    st.convs.detach(conv);
-    st.update_name(&cid, &d, |n| n.on = false);
-    st.watchers.retain(|w| w.conv != conv);
+    let held = st.held(conv);
+    if held.is_empty() {
+        return api_err("this conversation is not attached to a denden");
+    }
+    let multi = held.len() > 1;
+    let label = s(b, "label").to_lowercase();
+    let gone: Vec<(String, String)> = if truthy(b.get("all")) || (label.is_empty() && !multi) {
+        held.clone()
+    } else if label.is_empty() {
+        let each: Vec<String> = held.iter().map(|(cid, d)| format!("{d} in {}", st.label(cid))).collect();
+        return need("channel", format!("This conversation is {}. Which one should it leave, or {}?", and_list(&each), if held.len() == 2 { "both" } else { "all" }), json!({}));
+    } else {
+        match held.iter().find(|(cid, _)| st.label(cid) == label) {
+            Some(h) => vec![h.clone()],
+            None => return api_err(format!("this conversation is not attached to {label}")),
+        }
+    };
+    for (cid, d) in &gone {
+        st.convs.detach_from(conv, cid);
+        st.update_name(cid, d, |n| n.on = false);
+        log!("{d}@{} detached from {conv}", st.label(cid));
+    }
+    if gone.len() == held.len() {
+        st.convs.detach(conv);
+        st.watchers.retain(|w| w.conv != conv);
+    }
     st.save_convs();
-    let label = st.chans[&cid].ch.label();
-    log!("{d}@{label} detached from {conv}");
-    json!({ "denden": d, "label": label })
+    let left: Vec<Value> = gone.iter().map(|(cid, d)| json!({ "denden": d, "label": st.label(cid) })).collect();
+    json!({ "denden": gone[0].1, "label": st.label(&gone[0].0), "left": left, "multi": multi })
 }
 
 fn delete(st: &mut State, b: &Value) -> Value {
-    let name = s(b, "name").to_lowercase();
-    let cid = match st.held(s(b, "conv")).map(|(c, _)| c).or_else(|| st.cid_by_label(s(b, "label"))) {
-        Some(c) => c,
-        None => return api_err("which channel? run this from a conversation attached to it"),
+    let (name, written) = name_and_channel(s(b, "name"));
+    let label = if written.is_empty() { s(b, "label").to_lowercase() } else { written };
+    let here = |c: &Chan| c.ch.names.get(&name).is_some_and(|n| n.k == c.ch.me && n.active());
+    let cid = match channel_of(st, s(b, "conv"), &label, here, &name, |l| format!("delete {name}@{l}"), |ls| format!("no denden called {name} on this machine in {ls}")) {
+        Ok(c) => c,
+        Err(e) => return e,
     };
     let c = &st.chans[&cid];
-    if c.ch.names.get(&name).is_none_or(|n| n.k != c.ch.me || !n.active()) {
+    if !here(c) {
         return api_err(format!("no denden called {name} on this machine in {}", c.ch.label()));
     }
     let label = c.ch.label();
     if let Some(key) = st.convs.release(&cid, &name) {
-        st.watchers.retain(|w| w.conv != key);
+        if st.held(&key).is_empty() {
+            st.watchers.retain(|w| w.conv != key);
+        }
     }
     st.update_name(&cid, &name, |n| {
         n.d = true;
@@ -886,9 +1110,10 @@ fn invite(st: &mut State, b: &Value) -> Value {
         Some(t) if (60_000..=INVITE_MAX).contains(&t) => t,
         Some(_) => return api_err("an invitation lasts from 1 min to 24 h"),
     };
-    let cid = match st.held(s(b, "conv")).map(|(c, _)| c).or_else(|| st.cid_by_label(s(b, "label"))) {
-        Some(c) => c,
-        None => return api_err("which channel? run this from a conversation attached to it, or name it"),
+    let label = s(b, "label").to_lowercase();
+    let cid = match channel_of(st, s(b, "conv"), &label, |_| true, "This conversation", |l| format!("invite {l}"), |_| String::new()) {
+        Ok(c) => c,
+        Err(e) => return e,
     };
     let c = st.chans.get_mut(&cid).unwrap();
     if !c.ch.is_member() {
@@ -916,12 +1141,23 @@ fn invite(st: &mut State, b: &Value) -> Value {
     json!({ "code": code, "expires": expires, "label": c.ch.label() })
 }
 
+/// The denden of the channel named, or of the conversation's channel; of each of them (`channels`)
+/// when it is in several.
 fn who(st: &State, b: &Value) -> Value {
-    let cid = match st.held(s(b, "conv")).map(|(c, _)| c).or_else(|| st.cid_by_label(s(b, "label"))) {
-        Some(c) => c,
-        None => return api_err("which channel? run this from a conversation attached to it, or name it"),
-    };
-    who_in(st, &cid, st.held(s(b, "conv")).map(|(_, d)| d))
+    let conv = s(b, "conv");
+    let label = s(b, "label").to_lowercase();
+    if !label.is_empty() {
+        return match st.cid_by_label(&label) {
+            Some(cid) => who_in(st, &cid, st.convs.get(conv).and_then(|c| c.denden_in(&cid)).map(str::to_string)),
+            None => api_err(format!("this machine is not in a channel called {label}")),
+        };
+    }
+    let held = st.held(conv);
+    match held.len() {
+        0 => api_err("which channel? run this from a conversation attached to it, or name it"),
+        1 => who_in(st, &held[0].0, Some(held[0].1.clone())),
+        _ => json!({ "channels": held.iter().map(|(cid, d)| who_in(st, cid, Some(d.clone()))).collect::<Vec<_>>() }),
+    }
 }
 
 /// The denden of a channel, as `who` shows them; `me_d`: the asking conversation's denden.
@@ -967,39 +1203,59 @@ fn who_in(st: &State, cid: &str, me_d: Option<String>) -> Value {
     json!({ "label": c.ch.label(), "machine": c.ch.machine(), "denden": rows, "machines": c.ch.members.machines.len() + 1 })
 }
 
+/// The messages of a conversation's denden, with everyone or with one name (`with`, which can name
+/// its channel). In several channels: one list per channel (`channels`).
 fn history(st: &State, q: &http::Request) -> Value {
     let conv = q.q("conv").unwrap_or("");
-    let Some((cid, d)) = st.held(conv) else { return api_err("this conversation is not attached to a denden") };
-    let c = &st.chans[&cid];
-    let with = q.q("with").map(|w| w.trim_start_matches('@').to_lowercase());
+    let held = st.held(conv);
+    if held.is_empty() {
+        return api_err("this conversation is not attached to a denden");
+    }
+    let multi = held.len() > 1;
+    let (with, label) = name_and_channel(q.q("with").unwrap_or(""));
+    let with = Some(with).filter(|w| !w.is_empty());
+    let chosen: Vec<&(String, String)> = held.iter().filter(|(cid, _)| label.is_empty() || st.label(cid) == label).collect();
+    if chosen.is_empty() {
+        return api_err(format!("this conversation is not attached to {label}"));
+    }
     let n = q.q("n").and_then(|n| n.parse::<usize>().ok()).unwrap_or(20).clamp(1, 500);
-    let queued: HashSet<String> = c.ch.outbox.iter().map(|e| s(e, "id").to_string()).collect();
     let now = now_ms();
-    let all: Vec<&Value> = c
-        .ch
-        .log
-        .messages
-        .iter()
-        .filter(|m| s(m, "d") == d && s(m, "dir") != "note")
-        .filter(|m| with.as_deref().is_none_or(|w| s(m, "from") == w || m.get("to").is_some_and(|t| t.as_str() == Some(w) || t.as_array().is_some_and(|a| a.iter().any(|x| x.as_str() == Some(w))))))
-        .collect();
-    let list: Vec<Value> = all[all.len().saturating_sub(n)..]
-        .iter()
-        .map(|m| {
-            let mut v = item(c, m, now);
-            v["dir"] = json!(s(m, "dir"));
-            if s(m, "dir") == "out" {
-                v["queued"] = json!(queued.contains(s(m, "id")));
-            }
-            v
-        })
-        .collect();
-    json!({ "denden": d, "label": c.ch.label(), "messages": list })
+    let one = |cid: &str, d: &str| {
+        let c = &st.chans[cid];
+        let queued: HashSet<String> = c.ch.outbox.iter().map(|e| s(e, "id").to_string()).collect();
+        let all: Vec<&Value> = c
+            .ch
+            .log
+            .messages
+            .iter()
+            .filter(|m| s(m, "d") == d && s(m, "dir") != "note")
+            .filter(|m| with.as_deref().is_none_or(|w| s(m, "from") == w || m.get("to").is_some_and(|t| t.as_str() == Some(w) || t.as_array().is_some_and(|a| a.iter().any(|x| x.as_str() == Some(w))))))
+            .collect();
+        let list: Vec<Value> = all[all.len().saturating_sub(n)..]
+            .iter()
+            .map(|m| {
+                let mut v = mine(item(c, m, now), c, d, multi);
+                v["dir"] = json!(s(m, "dir"));
+                if s(m, "dir") == "out" {
+                    v["queued"] = json!(queued.contains(s(m, "id")));
+                }
+                v
+            })
+            .collect();
+        json!({ "denden": d, "label": c.ch.label(), "messages": list })
+    };
+    if !multi {
+        return one(&held[0].0, &held[0].1);
+    }
+    json!({ "channels": chosen.iter().map(|(cid, d)| one(cid, d)).collect::<Vec<_>>() })
 }
 
 fn set(st: &mut State, b: &Value) -> Value {
     let conv = s(b, "conv").to_string();
-    let Some((cid, d)) = st.held(&conv) else { return api_err("this conversation is not attached to a denden") };
+    let held = st.held(&conv);
+    if held.is_empty() {
+        return api_err("this conversation is not attached to a denden");
+    }
     if let Some(a) = b.get("auto").and_then(Value::as_bool) {
         st.convs.entry(&conv, now_ms()).auto = a;
         log!("{conv}: auto {}", if a { "on" } else { "off" });
@@ -1024,34 +1280,55 @@ fn set(st: &mut State, b: &Value) -> Value {
     }
     if let Some(role) = b.get("role").and_then(Value::as_str) {
         let role: String = role.trim().chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_ROLE).collect();
-        let before = st.chans.get(&cid).and_then(|c| c.ch.names.get(&d)).map(|n| n.role.clone()).unwrap_or_default();
-        st.update_name(&cid, &d, |n| n.role = role.clone());
-        // The conversation that changed it is told by its command; the others here, by a notice.
-        if role != before {
-            st.note_others(&cid, &d, &role_note(&d, &role), false, true);
+        // The role says what the conversation does: written on each of its denden.
+        for (cid, d) in &held {
+            let before = st.chans.get(cid).and_then(|c| c.ch.names.get(d)).map(|n| n.role.clone()).unwrap_or_default();
+            st.update_name(cid, d, |n| n.role = role.clone());
+            // The conversation that changed it is told by its command; the others here, by a notice.
+            if role != before {
+                st.note_others(cid, d, &role_note(d, &role), false, true);
+            }
         }
     }
     st.save_convs();
     conv_status(st, &conv)
 }
 
+/// The machines of a channel that `what` names: the ones to block, or the blocked ones to unblock.
+fn block_keys(c: &Chan, what: &str, on: bool) -> Vec<String> {
+    if on {
+        return c.ch.members.resolve(what).into_iter().filter(|k| !c.ch.members.blocked.contains_key(k)).collect();
+    }
+    let w = what.trim().to_lowercase();
+    let (name, fp) = match w.split_once('[') {
+        Some((n, rest)) => (n.trim().to_string(), norm_fp(rest)),
+        None => (w.clone(), String::new()),
+    };
+    c.ch.members.blocked.iter().filter(|(k, n)| **n == name && fingerprint_hex(k).starts_with(&fp)).map(|(k, _)| k.clone()).collect()
+}
+
+/// `machine@channel` (a fingerprint in brackets may follow either): the machine, and the channel
+/// if one is written.
+fn machine_and_channel(what: &str) -> (String, String) {
+    match what.split_once('@') {
+        None => (what.trim().to_string(), String::new()),
+        Some((m, rest)) => {
+            let (chan, tail) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+            (format!("{} {}", m.trim(), tail.trim()).trim().to_string(), chan.to_lowercase())
+        }
+    }
+}
+
 fn block(st: &mut State, b: &Value, on: bool) -> Value {
-    let cid = match st.held(s(b, "conv")).map(|(c, _)| c).or_else(|| st.cid_by_label(s(b, "label"))) {
-        Some(c) => c,
-        None => return api_err("which channel? run this from a conversation attached to it"),
+    let (what, written) = machine_and_channel(s(b, "machine"));
+    let (what, verb) = (what.as_str(), if on { "block" } else { "unblock" });
+    let label = if written.is_empty() { s(b, "label").to_lowercase() } else { written };
+    let cid = match channel_of(st, s(b, "conv"), &label, |c| !block_keys(c, what, on).is_empty(), what, |l| format!("{verb} {what}@{l}"), |ls| format!("no machine called {what} in {ls}")) {
+        Ok(c) => c,
+        Err(e) => return e,
     };
-    let what = s(b, "machine");
     let c = st.chans.get_mut(&cid).unwrap();
-    let keys: Vec<String> = if on {
-        c.ch.members.resolve(what).into_iter().filter(|k| !c.ch.members.blocked.contains_key(k)).collect()
-    } else {
-        let w = what.trim().to_lowercase();
-        let (name, fp) = match w.split_once('[') {
-            Some((n, rest)) => (n.trim().to_string(), norm_fp(rest)),
-            None => (w.clone(), String::new()),
-        };
-        c.ch.members.blocked.iter().filter(|(k, n)| **n == name && fingerprint_hex(k).starts_with(&fp)).map(|(k, _)| k.clone()).collect()
-    };
+    let keys = block_keys(c, what, on);
     match keys.len() {
         0 => return api_err(format!("no machine called {what} in {}", c.ch.label())),
         1 => {}
@@ -1086,7 +1363,7 @@ fn block(st: &mut State, b: &Value, on: bool) -> Value {
 async fn leave(shared: &Shared, b: &Value) -> Value {
     let (cid, handles, fx) = {
         let mut st = shared.lock().unwrap();
-        let Some(cid) = st.held(s(b, "conv")).map(|(c, _)| c).or_else(|| st.cid_by_label(s(b, "label"))) else {
+        let Some(cid) = st.cid_by_label(&s(b, "label").to_lowercase()) else {
             return api_err("which channel? name it: /denden:im leave <channel>");
         };
         let c = st.chans.remove(&cid).unwrap();
@@ -1094,10 +1371,13 @@ async fn leave(shared: &Shared, b: &Value) -> Value {
         for l in st.live.values().filter(|l| l.cid == cid) {
             fx.push(Effect::Kill(l.kill.clone()));
         }
-        let keys: Vec<String> = st.convs.attached().filter(|x| x.cid == cid).map(|x| x.key.clone()).collect();
+        // Its conversations leave it; one that is in other channels keeps listening to those.
+        let keys: Vec<String> = st.convs.attached().filter(|x| x.denden_in(&cid).is_some()).map(|x| x.key.clone()).collect();
         for k in keys {
-            st.convs.detach(&k);
-            st.watchers.retain(|w| w.conv != k);
+            st.convs.detach_from(&k, &cid);
+            if st.held(&k).is_empty() {
+                st.watchers.retain(|w| w.conv != k);
+            }
         }
         st.save_convs();
         let handles: Vec<SwarmHandle> = c.swarms.values().filter_map(|s| s.handle.clone()).collect();
@@ -1121,19 +1401,19 @@ fn hook(st: &mut State, b: &Value) -> Value {
     let prompt = s(b, "event") == "UserPromptSubmit";
     let session = s(b, "session");
     let conv = format!("{app}:{session}");
-    if app == "codex" && st.held(&conv).is_none() {
+    if app == "codex" && st.held(&conv).is_empty() {
         let home_c = b.get("codexHome").and_then(Value::as_str).filter(|h| !h.is_empty()).map(PathBuf::from).unwrap_or_else(codex::codex_home);
         if let codex::Kind::Sub(parent) = codex::classify(&home_c, session) {
             if let Some(root) = codex::user_thread(&home_c, &parent) {
                 let key = format!("codex:{root}");
-                if st.held(&key).is_some() {
+                if !st.held(&key).is_empty() {
                     st.wakes.entry(key).or_default().busy_since = Some(now);
                 }
             }
         }
         return json!({ "accepted": false, "items": [] });
     }
-    if st.held(&conv).is_none() {
+    if st.held(&conv).is_empty() {
         return json!({ "accepted": false, "items": [] });
     }
     st.last_active = now;
@@ -1168,10 +1448,15 @@ fn hook(st: &mut State, b: &Value) -> Value {
             items = take_unread(st, &conv, false);
         }
     }
-    let (cid, d) = st.held(&conv).unwrap();
+    // Who the messages are for: the denden, each with its channel when there are several.
+    let held = st.held(&conv);
+    let who = match &held[..] {
+        [(_, d)] => d.clone(),
+        _ => held.iter().map(|(cid, d)| format!("{d}@{}", st.label(cid))).collect::<Vec<_>>().join(", "),
+    };
     st.save_convs();
     st.save_wakes();
-    json!({ "accepted": true, "items": items, "auto": auto, "denden": d, "label": st.chans[&cid].ch.label(), "conv": conv })
+    json!({ "accepted": true, "items": items, "auto": auto, "denden": who, "label": st.label(&held[0].0), "conv": conv })
 }
 
 // ---------- the dashboard ----------
@@ -1467,19 +1752,18 @@ async fn handle_api(shared: Shared, stream: tokio::net::TcpStream, token: String
             let q = json!({ "conv": req.q("conv").unwrap_or(""), "label": req.q("label").unwrap_or("") });
             reply(who(&shared.lock().unwrap(), &q))
         }
-        "POST /send" => reply(send(&shared, &b).await.unwrap_or_else(api_err)),
+        "POST /send" => reply(send(&shared, &b).await.unwrap_or_else(|refusal| refusal)),
         "GET /inbox" => {
             let mut st = shared.lock().unwrap();
             let conv = req.q("conv").unwrap_or("").to_string();
-            match st.held(&conv) {
-                None => reply(api_err("this conversation is not attached to a denden")),
-                Some(_) => {
-                    st.last_active = now_ms();
-                    let items = take_unread(&mut st, &conv, req.q("peek").is_some());
-                    let auto = st.convs.get(&conv).is_some_and(|c| c.auto);
-                    st.save_wakes();
-                    reply(json!({ "items": items, "auto": auto }))
-                }
+            if st.held(&conv).is_empty() {
+                reply(api_err("this conversation is not attached to a denden"))
+            } else {
+                st.last_active = now_ms();
+                let items = take_unread(&mut st, &conv, req.q("peek").is_some());
+                let auto = st.convs.get(&conv).is_some_and(|c| c.auto);
+                st.save_wakes();
+                reply(json!({ "items": items, "auto": auto }))
             }
         }
         "GET /watch" => {
@@ -1487,14 +1771,14 @@ async fn handle_api(shared: Shared, stream: tokio::net::TcpStream, token: String
             let (tx, rx) = mpsc::unbounded_channel::<String>();
             let wid = {
                 let mut st = shared.lock().unwrap();
-                if st.held(&conv).is_none() {
+                if st.held(&conv).is_empty() {
                     None
                 } else {
                     st.next_id += 1;
                     let wid = st.next_id;
                     st.last_active = now_ms();
                     // A new listener starts from what is unread: everything announced again.
-                    st.wakes.entry(conv.clone()).or_default().notified = 0;
+                    st.wakes.entry(conv.clone()).or_default().notified.clear();
                     st.watchers.push(Watcher { id: wid, conv: conv.clone(), tx, once: req.q("once").is_some() });
                     notify(&mut st);
                     Some(wid)
@@ -1511,7 +1795,16 @@ async fn handle_api(shared: Shared, stream: tokio::net::TcpStream, token: String
         "POST /read" => {
             let mut st = shared.lock().unwrap();
             let seqs: Vec<u64> = b.get("seqs").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
-            mark_read(&mut st, s(&b, "conv"), &seqs);
+            // Sequences count per channel: the item said which one (`chan`). Without it, only a
+            // conversation in one channel can be meant.
+            let held = st.held(s(&b, "conv"));
+            let cid = match s(&b, "chan") {
+                "" => Some(&held).filter(|h| h.len() == 1).map(|h| h[0].0.clone()),
+                l => held.iter().map(|(cid, _)| cid).find(|cid| st.label(cid) == l).cloned(),
+            };
+            if let Some(cid) = cid {
+                mark_read(&mut st, s(&b, "conv"), &seqs.iter().map(|q| (cid.clone(), *q)).collect::<Vec<_>>());
+            }
             st.save_wakes();
             reply(json!({ "ok": true }))
         }
@@ -1596,7 +1889,7 @@ fn idle_check(shared: &Shared) -> bool {
     let now = now_ms();
     // Attached conversations keep it up (design decision 27), and so does an invitation not used
     // yet: the new machine is admitted by this one, which must be online when it comes.
-    let attached = st.convs.attached().any(|c| st.chans.contains_key(&c.cid));
+    let attached = st.convs.attached().any(|c| c.held().iter().any(|(cid, _)| st.chans.contains_key(cid)));
     let inviting = st.chans.values().any(|c| c.ch.cfg.get("invites").and_then(Value::as_array).is_some_and(|a| a.iter().any(|i| u(i, "exp") > now)));
     // An open dashboard counts as presence.
     let watched = st.ui_pages.values().any(|p| p.alive(now));
@@ -1759,13 +2052,48 @@ mod tests {
 
     #[test]
     fn recipient_lists() {
-        assert_eq!(recipients("all").unwrap(), None);
-        assert_eq!(recipients("@back").unwrap(), Some(vec!["back".to_string()]));
-        assert_eq!(recipients("api,stress, db").unwrap(), Some(vec!["api".to_string(), "stress".to_string(), "db".to_string()]));
-        assert_eq!(recipients("api,api").unwrap(), Some(vec!["api".to_string()]));
+        let names = |l: &[&str]| Some(l.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert_eq!(recipients("all").unwrap(), (None, None));
+        assert_eq!(recipients("@back").unwrap(), (names(&["back"]), None));
+        assert_eq!(recipients("api,stress, db").unwrap(), (names(&["api", "stress", "db"]), None));
+        assert_eq!(recipients("api,api").unwrap(), (names(&["api"]), None));
         assert!(recipients("api,all").is_err());
         assert!(recipients("Bad Name!").is_err());
         assert!(recipients("").is_err());
+    }
+
+    #[test]
+    fn recipients_can_name_their_channel() {
+        let names = |l: &[&str]| Some(l.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        let chan = |c: &str| Some(c.to_string());
+        assert_eq!(recipients("back@vibedoc-chan").unwrap(), (names(&["back"]), chan("vibedoc-chan")));
+        assert_eq!(recipients("@Back@Vibedoc-Chan").unwrap(), (names(&["back"]), chan("vibedoc-chan")));
+        assert_eq!(recipients("all@infra-chan").unwrap(), (None, chan("infra-chan")));
+        // Written once, it goes for the whole list; twice the same is fine.
+        assert_eq!(recipients("api,stress@infra-chan").unwrap(), (names(&["api", "stress"]), chan("infra-chan")));
+        assert_eq!(recipients("api@infra-chan, stress@infra-chan").unwrap(), (names(&["api", "stress"]), chan("infra-chan")));
+        // Two channels are two messages.
+        assert!(recipients("api@vibedoc-chan,db@infra-chan").is_err());
+        assert!(recipients("api@a@b").is_err());
+        assert!(recipients("api@").is_err());
+    }
+
+    #[test]
+    fn lists_read_like_a_sentence() {
+        let v = |l: &[&str]| l.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(and_list(&v(&["a"])), "a");
+        assert_eq!(and_list(&v(&["a", "b"])), "a and b");
+        assert_eq!(or_list(&v(&["a", "b", "c"])), "a, b or c");
+    }
+
+    #[test]
+    fn a_command_can_name_its_channel() {
+        assert_eq!(name_and_channel("old@Infra-Chan"), ("old".to_string(), "infra-chan".to_string()));
+        assert_eq!(name_and_channel("@old"), ("old".to_string(), String::new()));
+        assert_eq!(machine_and_channel("srv-api"), ("srv-api".to_string(), String::new()));
+        assert_eq!(machine_and_channel("srv-api@infra-chan"), ("srv-api".to_string(), "infra-chan".to_string()));
+        assert_eq!(machine_and_channel("srv-api [1a2b-3c4d]@infra-chan"), ("srv-api [1a2b-3c4d]".to_string(), "infra-chan".to_string()));
+        assert_eq!(machine_and_channel("srv-api@infra-chan [1a2b-3c4d]"), ("srv-api [1a2b-3c4d]".to_string(), "infra-chan".to_string()));
     }
 
     #[test]

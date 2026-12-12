@@ -81,26 +81,57 @@ fn b(v: &Value, k: &str) -> bool {
     v.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// The channel to show with every name of a record: its own, when its conversation is in several
+/// channels (`multi`); none for a conversation in one channel.
+fn channel(it: &Value) -> Option<&str> {
+    Some(s(it, "chan")).filter(|c| b(it, "multi") && !c.is_empty())
+}
+
+/// A name as the conversation of record `it` sees it: `api`, or `api@infra-chan` in several channels.
+pub fn name(n: &str, it: &Value) -> String {
+    match channel(it) {
+        Some(c) => format!("{n}@{c}"),
+        None => n.to_string(),
+    }
+}
+
+/// Who a message was sent to (`to`: "all" or the names), as its sender sees it.
+pub fn recipients(it: &Value) -> String {
+    match it.get("to") {
+        Some(Value::String(_)) => name("all", it),
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(|n| name(n, it)).collect::<Vec<_>>().join(", "),
+        _ => String::new(),
+    }
+}
+
 /// Who a message went to, as the receiving side shows it: nothing for itself, "to all" for the
 /// whole channel, the list when others got it too.
 fn audience(item: &Value, me: &str) -> Option<String> {
     match item.get("to") {
         Some(Value::String(t)) if t == "all" => Some("to all".into()),
         Some(Value::Array(a)) if a.len() > 1 => {
-            let others: Vec<&str> = a.iter().filter_map(Value::as_str).filter(|n| *n != me).collect();
+            let others: Vec<String> = a.iter().filter_map(Value::as_str).filter(|n| *n != me).map(|n| name(n, item)).collect();
             Some(format!("also to {}", others.join(", ")))
         }
         _ => None,
     }
 }
 
-/// One record handed to a conversation (a message or a notice from denden).
+/// One record handed to a conversation (a message or a notice from denden). `me`: its denden,
+/// when the record does not say which one it is for.
 pub fn item(it: &Value, me: &str) -> String {
+    let me = Some(s(it, "me")).filter(|m| !m.is_empty()).unwrap_or(me);
     if s(it, "kind") == "note" {
         let text = s(it, "text");
-        return if b(it, "alert") && !text.starts_with('⚠') { alert(text) } else { info(text) };
+        return match channel(it).filter(|_| !b(it, "own")) {
+            // In several channels, a notice says which one it is about.
+            Some(c) if b(it, "alert") || text.starts_with('⚠') => alert(&format!("{c} · {}", text.trim_start_matches('⚠').trim_start())),
+            Some(c) => info(&format!("{c} · {text}")),
+            None if b(it, "alert") && !text.starts_with('⚠') => alert(text),
+            None => info(text),
+        };
     }
-    let mut head = vec![s(it, "from").to_string()];
+    let mut head = vec![name(s(it, "from"), it)];
     if let Some(a) = audience(it, me) {
         head.push(a);
     }
@@ -117,12 +148,7 @@ pub fn item(it: &Value, me: &str) -> String {
 
 /// A message this conversation sent, as `history` shows it.
 pub fn sent(it: &Value) -> String {
-    let to = match it.get("to") {
-        Some(Value::String(t)) if t == "all" => "all".to_string(),
-        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
-        _ => String::new(),
-    };
-    let mut head = vec![format!("→ {to}")];
+    let mut head = vec![format!("→ {}", recipients(it))];
     if !s(it, "re").is_empty() {
         head.push("reply".into());
     } else if b(it, "ask") {
@@ -172,5 +198,29 @@ mod tests {
         assert_eq!(item(&group, "db"), "> 🐌» (( coord · also to api, stress : Restart ))");
         let note = json!({ "kind": "note", "text": "⚠ alice already existed", "alert": true });
         assert_eq!(item(&note, "alice"), "> 🐌» (( ⚠ alice already existed ))");
+        // The channel a record carries changes nothing for a conversation in one channel.
+        let one = json!({ "kind": "msg", "id": "a1b2c3", "from": "coord", "to": ["back"], "text": "Hi", "me": "back", "chan": "vibedoc-chan" });
+        assert_eq!(item(&one, ""), "> 🐌» (( coord : Hi ))");
+    }
+
+    #[test]
+    fn in_several_channels_every_name_shows_its_channel() {
+        let m = json!({ "kind": "msg", "id": "d7e8f9", "from": "db", "to": ["ops"], "text": "Can I restart the replica?", "ask": true, "me": "ops", "chan": "infra-chan", "multi": true });
+        assert_eq!(item(&m, "coord"), "> 🐌» (( db@infra-chan · reply expected #d7e8f9 : Can I restart the replica? ))");
+        let all = json!({ "kind": "msg", "id": "y", "from": "db", "to": "all", "text": "Freeze", "me": "ops", "chan": "infra-chan", "multi": true });
+        assert_eq!(item(&all, ""), "> 🐌» (( db@infra-chan · to all : Freeze ))");
+        let group = json!({ "kind": "msg", "id": "z", "from": "db", "to": ["ops", "cache"], "text": "Restart", "me": "ops", "chan": "infra-chan", "multi": true });
+        assert_eq!(item(&group, "coord"), "> 🐌» (( db@infra-chan · also to cache@infra-chan : Restart ))");
+        let out = json!({ "dir": "out", "to": ["db"], "text": "Yes, go ahead", "re": "d7e8f9", "chan": "infra-chan", "multi": true });
+        assert_eq!(sent(&out), "> 🐌» (( → db@infra-chan · reply : Yes, go ahead ))");
+        let out = json!({ "dir": "out", "to": "all", "text": "Freeze", "chan": "infra-chan", "multi": true });
+        assert_eq!(sent(&out), "> 🐌» (( → all@infra-chan : Freeze ))");
+        let note = json!({ "kind": "note", "text": "New role for db: \"replica\"", "chan": "infra-chan", "multi": true });
+        assert_eq!(item(&note, "ops"), "> 🐌» (( infra-chan · New role for db: \"replica\" ))");
+        let warn = json!({ "kind": "note", "text": "⚠ ops already existed", "alert": true, "chan": "infra-chan", "multi": true });
+        assert_eq!(item(&warn, "ops"), "> 🐌» (( ⚠ infra-chan · ops already existed ))");
+        // About the conversation itself: no channel.
+        let own = json!({ "kind": "note", "text": "Limit of 20 wake-ups per hour reached", "own": true, "chan": "infra-chan", "multi": true });
+        assert_eq!(item(&own, "ops"), "> 🐌» (( Limit of 20 wake-ups per hour reached ))");
     }
 }

@@ -10,6 +10,8 @@
 // - Codex only: one notice at a time, until it is read or expires; queue failures are retried a
 //   few times before the conversation stops being woken.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 
 /// A Codex turn counts as finished after this long without a Stop hook (an interrupted turn sends none).
@@ -25,9 +27,12 @@ const HOUR: u64 = 3600 * 1000;
 
 /// One unread record, as far as waking is concerned.
 pub struct Unread {
+    /// The channel folder it is in: sequences count per channel.
+    pub chan: String,
     pub seq: u64,
     /// When it arrived here.
     pub at: u64,
+    /// Who sent it, as the conversation is shown it.
     pub from: String,
 }
 
@@ -37,15 +42,15 @@ pub enum Decision {
     /// Due, but the budget is spent; `first`: the first time since the last wake-up, when the
     /// conversation is to be told.
     Spent { first: bool },
-    Wake { n: usize, senders: Vec<String>, upto: u64 },
+    Wake { n: usize, senders: Vec<String> },
 }
 
 #[derive(Default, Debug, Clone)]
 pub struct WakeState {
     /// Wake-ups in the last hour.
     pub wakes: Vec<u64>,
-    /// The newest seq already announced or handed over: only newer ones wake.
-    pub notified: u64,
+    /// Per channel folder, the newest seq already announced or handed over: only newer ones wake.
+    pub notified: HashMap<String, u64>,
     /// Codex: a turn is running since then.
     pub busy_since: Option<u64>,
     /// Codex: a notice was queued then and is not read yet.
@@ -90,7 +95,7 @@ impl WakeState {
                 _ => self.pending = None,
             }
         }
-        let fresh: Vec<&Unread> = unread.iter().filter(|u| u.seq > self.notified).collect();
+        let fresh: Vec<&Unread> = unread.iter().filter(|u| u.seq > self.notified.get(&u.chan).copied().unwrap_or(0)).collect();
         if fresh.is_empty() || self.in_flight || (codex && self.failures >= MAX_FAILURES) {
             return Decision::Nothing;
         }
@@ -114,23 +119,23 @@ impl WakeState {
                 senders.push(u.from.clone());
             }
         }
-        let upto = unread.iter().map(|u| u.seq).max().unwrap_or(self.notified);
         self.record(now);
         if codex {
             self.pending = Some(now);
             self.in_flight = true;
         }
-        Decision::Wake { n: unread.len(), senders, upto }
+        Decision::Wake { n: unread.len(), senders }
     }
 
-    /// Announced or handed over up to `upto`: those no longer wake.
-    pub fn handed(&mut self, upto: u64) {
-        self.notified = self.notified.max(upto);
+    /// Announced or handed over up to `upto` in channel `chan`: those no longer wake.
+    pub fn handed(&mut self, chan: &str, upto: u64) {
+        let n = self.notified.entry(chan.to_string()).or_default();
+        *n = (*n).max(upto);
         self.pending = None;
     }
 
     /// A Codex queue command finished. On failure the messages are announced again later.
-    pub fn queued(&mut self, result: &Result<(), String>, prev_notified: u64) {
+    pub fn queued(&mut self, result: &Result<(), String>, prev_notified: HashMap<String, u64>) {
         self.in_flight = false;
         match result {
             Ok(()) => {
@@ -163,7 +168,8 @@ impl WakeState {
     pub fn from_json(v: &Value) -> WakeState {
         WakeState {
             wakes: v.get("wakes").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default(),
-            notified: v.get("notified").and_then(Value::as_u64).unwrap_or(0),
+            // A number is an older denden's: what was unread is announced once more.
+            notified: v.get("notified").and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, v)| v.as_u64().map(|v| (k.clone(), v))).collect()).unwrap_or_default(),
             busy_since: v.get("busySince").and_then(Value::as_u64),
             failures: v.get("failures").and_then(Value::as_u64).unwrap_or(0) as u32,
             codex: v.get("codex").and_then(crate::codex::argv_of),
@@ -179,7 +185,7 @@ mod tests {
     use super::*;
 
     fn unread(list: &[(u64, u64)]) -> Vec<Unread> {
-        list.iter().map(|(seq, at)| Unread { seq: *seq, at: *at, from: "coord".into() }).collect()
+        list.iter().map(|(seq, at)| Unread { chan: "c1".into(), seq: *seq, at: *at, from: "coord".into() }).collect()
     }
 
     #[test]
@@ -187,8 +193,8 @@ mod tests {
         let mut w = WakeState::default();
         let u = unread(&[(1, 1000)]);
         assert_eq!(w.decide(1500, &u, 20, false), Decision::Nothing, "debounce");
-        assert!(matches!(w.decide(3100, &u, 20, false), Decision::Wake { n: 1, upto: 1, .. }));
-        w.handed(1);
+        assert!(matches!(w.decide(3100, &u, 20, false), Decision::Wake { n: 1, .. }));
+        w.handed("c1", 1);
         assert_eq!(w.decide(4000, &u, 20, false), Decision::Nothing, "already announced");
     }
 
@@ -199,7 +205,7 @@ mod tests {
         for seq in 1..=3 {
             let u = unread(&[(seq, now)]);
             assert!(matches!(w.decide(now + DEBOUNCE, &u, 3, false), Decision::Wake { .. }));
-            w.handed(seq);
+            w.handed("c1", seq);
             now += 60_000;
         }
         let u = unread(&[(4, now)]);
@@ -212,7 +218,7 @@ mod tests {
         for seq in 1..50 {
             let u = unread(&[(seq, 0)]);
             assert!(matches!(free.decide(DEBOUNCE + seq, &u, 0, false), Decision::Wake { .. }));
-            free.handed(seq);
+            free.handed("c1", seq);
         }
     }
 
@@ -225,11 +231,26 @@ mod tests {
         w.hook(false, 1000);
         assert!(matches!(w.decide(DEBOUNCE + 1000, &u, 20, true), Decision::Wake { .. }));
         assert_eq!(w.decide(DEBOUNCE + 2000, &unread(&[(1, 0), (2, 0)]), 20, true), Decision::Nothing, "in flight");
-        w.queued(&Ok(()), 0);
+        w.queued(&Ok(()), HashMap::new());
         assert_eq!(w.decide(DEBOUNCE + 3000, &unread(&[(1, 0), (2, 0)]), 20, true), Decision::Nothing, "its notice is pending");
         // The notice was not taken up: after it expires, the newer message wakes again (gap passed).
         let later = DEBOUNCE + 1000 + PENDING_TTL + 1;
-        assert!(matches!(w.decide(later, &unread(&[(1, 0), (2, 0)]), 20, true), Decision::Wake { upto: 2, .. }));
+        assert!(matches!(w.decide(later, &unread(&[(1, 0), (2, 0)]), 20, true), Decision::Wake { n: 2, .. }));
+    }
+
+    #[test]
+    fn sequences_count_per_channel() {
+        let mut w = WakeState::default();
+        let one = |chan: &str, seq| Unread { chan: chan.into(), seq, at: 0, from: "coord".into() };
+        assert!(matches!(w.decide(DEBOUNCE, &[one("c1", 7)], 0, false), Decision::Wake { .. }));
+        w.handed("c1", 7);
+        // A lower sequence in another channel is new all the same.
+        assert!(matches!(w.decide(DEBOUNCE + 1, &[one("c1", 7), one("c2", 3)], 0, false), Decision::Wake { n: 2, .. }));
+        w.handed("c2", 3);
+        assert_eq!(w.decide(DEBOUNCE + 2, &[one("c1", 7), one("c2", 3)], 0, false), Decision::Nothing);
+        let back = WakeState::from_json(&w.to_json());
+        assert_eq!(back.notified, w.notified);
+        assert!(WakeState::from_json(&json!({ "notified": 12 })).notified.is_empty(), "an older file");
     }
 
     #[test]
@@ -239,7 +260,7 @@ mod tests {
         let mut now = DEBOUNCE;
         for _ in 0..MAX_FAILURES {
             assert!(matches!(w.decide(now, &u, 20, true), Decision::Wake { .. }));
-            w.queued(&Err("exit 1".into()), 0);
+            w.queued(&Err("exit 1".into()), HashMap::new());
             now += MIN_GAP;
         }
         assert_eq!(w.decide(now, &u, 20, true), Decision::Nothing, "given up after repeated failures");

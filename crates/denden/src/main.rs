@@ -40,14 +40,16 @@ fn help() -> String {
 Usage, from a conversation (the skill passes --session for Claude; Codex sets CODEX_THREAD_ID):
   denden                              this conversation's denden, channel, mode and unread count
   denden create <channel> [as <name>] create a channel on this machine and attach this conversation
-  denden join <channel> [as <name>]   attach this conversation to a channel (--move: take the name
-                                      from another conversation here; asks for the invitation code
-                                      on a local page when this machine is not in the channel yet)
+  denden join <channel> [as <name>]   attach this conversation to a channel; it keeps the channels it
+                                      is already in (--move: take the name from another conversation
+                                      here; asks for the invitation code on a local page when this
+                                      machine is not in the channel yet)
   denden invite [--for <time>]        a single-use invitation code for a new machine, on a local page
                                       (valid 30 min, or the time given: 45m, 2h, up to 24h)
   denden open <url>                   open a denden local page in the system browser
   denden who                          the denden of the channel: machine, role, state
-  denden send <to> <text>             send without waiting for a reply (<to>: name, a,b,c, or all)
+  denden send <to> <text>             send without waiting for a reply (<to>: name, a,b,c, or all;
+                                      name@channel from a conversation in several channels)
   denden ask <to> <text>              send and ask for a reply
   denden history [<name>] [-n <N>]    this denden's messages
   denden role \"<text>\"                the role shown in who
@@ -55,7 +57,8 @@ Usage, from a conversation (the skill passes --session for Claude; Codex sets CO
   denden wakes <n>|off                wake-ups per hour for this conversation
   denden pause | resume               stop listening and waking up (messages wait), or start again
   denden keepalive on|off             keep this machine's daemon up without attached conversations
-  denden detach                       detach this conversation (the denden stays, its messages wait)
+  denden detach [<channel>]           detach this conversation (the denden stays, its messages
+                                      wait); --all: from every channel it is in
   denden delete <name>                delete a denden of this machine (the name stays bound to it)
   denden block|unblock <machine>      ignore a machine, here only
   denden leave <channel>              this machine leaves the channel
@@ -414,9 +417,40 @@ fn call_up(method: &str, path: &str, body: Option<&Value>, timeout_ms: u64) -> R
 /// The answer, or its error printed as an alert (and exit).
 fn ok(v: Value) -> Value {
     if let Some(e) = v.get("error").and_then(Value::as_str) {
+        // Several channels fit and none was written: nothing was done, and the line says how to
+        // name one. Information, not an alert.
+        if vs(&v, "need") == "which" {
+            say(info(e));
+            output::flush();
+            std::process::exit(1);
+        }
         fail(e);
     }
     v
+}
+
+/// The channels of a conversation's status: one, or several (design 4.14).
+fn channels(c: &Value) -> Vec<Value> {
+    let list = arr(c, "channels");
+    if list.is_empty() && !vs(c, "denden").is_empty() { vec![c.clone()] } else { list }
+}
+
+/// How a line names the conversation of status `c`: by its denden, or, in several channels, as
+/// "this conversation" (`start`: at the start of a line).
+fn subject(c: &Value, start: bool) -> String {
+    match channels(c).len() {
+        0 | 1 => vs(c, "denden").to_string(),
+        _ if start => "This conversation".into(),
+        _ => "this conversation".into(),
+    }
+}
+
+/// "a", "a and b", "a, b and c".
+fn and_list(v: &[String]) -> String {
+    match v.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => v.join(""),
+    }
 }
 
 fn q(path: &str, params: &[(&str, &str)]) -> String {
@@ -460,30 +494,39 @@ fn cmd_status(_pos: &[String], opts: &Opts) {
     if !truthy(c.get("attached")) {
         return say(info("This conversation is not attached to a denden · /denden:im create <channel> as <name>, or /denden:im join <channel> as <name>"));
     }
-    say(info(&status_line(c)));
+    // One line per channel the conversation is in.
+    channels(c).iter().for_each(|ch| say(info(&status_line(c, ch))));
 }
 
-fn status_line(c: &Value) -> String {
-    let online = arr(c, "online").len();
+/// One channel (`ch`) of a conversation's status (`c`, which has its settings).
+fn status_line(c: &Value, ch: &Value) -> String {
+    let online = arr(ch, "online").len();
     let paused = if truthy(c.get("paused")) { " · paused" } else { "" };
-    format!("{} in {} · auto {}{paused} · {online} online · {} unread", vs(c, "denden"), vs(c, "label"), if truthy(c.get("auto")) { "on" } else { "off" }, vu(c, "unread"))
+    format!("{} in {} · auto {}{paused} · {online} online · {} unread", vs(ch, "denden"), vs(ch, "label"), if truthy(c.get("auto")) { "on" } else { "off" }, vu(ch, "unread"))
 }
 
 fn attached_lines(r: &Value, moved_on_request: bool) -> Vec<String> {
     let (d, label) = (vs(r, "denden"), vs(r, "label"));
     let unread = vu(r, "unread");
     let mut lines = Vec::new();
+    // A join adds a channel: the conversation keeps the ones it is already in.
+    let also = if truthy(r.get("also")) { "also " } else { "" };
     if !r["moved"].is_null() && !moved_on_request {
         lines.push(info(&format!("{d} taken over here · the previous conversation was no longer listening")));
     }
     if !r["moved"].is_null() {
         let extra = if unread > 0 { format!(" · {unread} unread · history: /denden:im history") } else { " · history: /denden:im history".to_string() };
-        lines.push(info(&format!("This conversation is now {d} in {label}{extra}")));
+        lines.push(info(&format!("This conversation is now {also}{d} in {label}{extra}")));
     } else {
         let online: Vec<String> = arr(r, "online").iter().filter_map(Value::as_str).map(str::to_string).collect();
         let who = if online.is_empty() { "nobody else online yet".to_string() } else { format!("online: {}", online.join(", ")) };
         let extra = if unread > 0 { format!(" · {unread} unread") } else { String::new() };
-        lines.push(info(&format!("This conversation is {d} in {label} · {who}{extra}")));
+        lines.push(info(&format!("This conversation is {also}{d} in {label} · {who}{extra}")));
+    }
+    // In several channels: which ones, and how to leave one.
+    let labels: Vec<String> = arr(r, "channels").iter().map(|ch| vs(ch, "label").to_string()).collect();
+    if labels.len() > 1 {
+        lines.push(info(&format!("It is now in {} channels: {} · to leave one: /denden:im detach <channel>", labels.len(), and_list(&labels))));
     }
     lines
 }
@@ -829,7 +872,7 @@ fn show_url(url: &str, why: &str, what: &str, no_browser: bool) {
 
 fn cmd_invite(pos: &[String], opts: &Opts) {
     let h = here(opts);
-    let label = pos.first().cloned().unwrap_or_default();
+    let label = pos.first().map(|l| l.to_lowercase()).unwrap_or_default();
     if flag(opts, "print") && !std::io::stdout().is_terminal() {
         fail("--print only works in your own terminal: the code must not land in an AI conversation");
     }
@@ -844,7 +887,15 @@ fn cmd_invite(pos: &[String], opts: &Opts) {
     if h.conv.is_some() && no_display() && !flag(opts, "print") {
         // A server without a desktop: no page; the code shows in the user's own terminal.
         let st = call("GET", &q("/status", &[("conv", h.conv.as_deref().unwrap_or("")), ("label", &label)]), None, 10000);
-        let l = Some(vs(&st["conv"], "label").to_string()).filter(|l| !l.is_empty()).unwrap_or_else(|| label.clone());
+        let among: Vec<String> = channels(&st["conv"]).iter().map(|c| vs(c, "label").to_string()).collect();
+        if label.is_empty() && among.len() > 1 {
+            let ins: Vec<String> = among.iter().map(|l| format!("in {l}")).collect();
+            let cmds: Vec<String> = among.iter().map(|l| format!("invite {l}")).collect();
+            say(info(&format!("This conversation is {} · nothing done · say which one: {}", and_list(&ins), cmds.join(" or "))));
+            output::flush();
+            std::process::exit(1);
+        }
+        let l = Some(label.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| vs(&st["conv"], "label").to_string());
         let l = if l.is_empty() { "<channel>".to_string() } else { l };
         say(info(&format!("{} has no browser for the invitation page", machine_name())));
         say(info(&format!(
@@ -919,20 +970,29 @@ fn cmd_who(pos: &[String], opts: &Opts) {
     let h = here(opts);
     let label = pos.first().cloned().unwrap_or_default();
     let r = ok(call("GET", &q("/who", &[("conv", h.conv.as_deref().unwrap_or("")), ("label", &label)]), None, 10000));
-    let rows = arr(&r, "denden");
-    let mut lines = vec![info(&format!("{} · {} denden on {} machine(s)", vs(&r, "label"), rows.len(), vu(&r, "machines")))];
-    if !rows.is_empty() {
-        lines.push("| denden | machine | role | state |".into());
-        lines.push("|---|---|---|---|".into());
-        for row in rows {
-            let app = match vs(&row, "app") {
-                "claude" => " · Claude",
-                "codex" => " · Codex",
-                _ => "",
-            };
-            let you = if truthy(row.get("you")) { " (you)" } else { "" };
-            let role = vs(&row, "role").replace('|', "/");
-            lines.push(format!("| {}{you} | {}{app} | {role} | {} |", vs(&row, "denden"), vs(&row, "machine"), vs(&row, "state")));
+    // A conversation in several channels sees each of them, under its name.
+    let tables = if r.get("channels").is_some() { arr(&r, "channels") } else { vec![r] };
+    let mut lines = Vec::new();
+    for t in tables {
+        if !lines.is_empty() {
+            // A blank line ends the table above.
+            lines.push(" ".to_string());
+        }
+        let rows = arr(&t, "denden");
+        lines.push(info(&format!("{} · {} denden on {} machine(s)", vs(&t, "label"), rows.len(), vu(&t, "machines"))));
+        if !rows.is_empty() {
+            lines.push("| denden | machine | role | state |".into());
+            lines.push("|---|---|---|---|".into());
+            for row in rows {
+                let app = match vs(&row, "app") {
+                    "claude" => " · Claude",
+                    "codex" => " · Codex",
+                    _ => "",
+                };
+                let you = if truthy(row.get("you")) { " (you)" } else { "" };
+                let role = vs(&row, "role").replace('|', "/");
+                lines.push(format!("| {}{you} | {}{app} | {role} | {} |", vs(&row, "denden"), vs(&row, "machine"), vs(&row, "state")));
+            }
         }
     }
     lines.into_iter().for_each(say);
@@ -957,10 +1017,10 @@ fn message_text(pos: &[String], opts: &Opts) -> String {
 }
 
 fn sent_lines(r: &Value, text: &str) -> Vec<String> {
+    // From a conversation in several channels, every name shows its channel (`r` says which).
     let to = match r.get("to") {
-        Some(Value::String(_)) => format!("all ({} denden)", vu(r, "count")),
-        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
-        _ => String::new(),
+        Some(Value::String(_)) => format!("{} ({} denden)", output::recipients(r), vu(r, "count")),
+        _ => output::recipients(r),
     };
     let kind = if !r["re"].is_null() {
         " · reply"
@@ -971,7 +1031,7 @@ fn sent_lines(r: &Value, text: &str) -> Vec<String> {
     };
     let mut lines = vec![info(&format!("→ {to}{kind} : {text}"))];
     let names = |v: &Value| {
-        let n = arr(v, "names").iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+        let n = arr(v, "names").iter().filter_map(Value::as_str).map(|n| output::name(n, r)).collect::<Vec<_>>();
         if n.is_empty() { vs(v, "machine").to_string() } else { n.join(", ") }
     };
     for qd in arr(r, "queued") {
@@ -1015,7 +1075,16 @@ fn handover_lines(items: &[Value], me: &str, auto: bool) -> Vec<String> {
         let n = if late == 1 { "1 message".to_string() } else { format!("{late} messages") };
         lines.push(info(&format!("{n} arrived while you were away")));
     } else if msgs > 1 {
-        lines.push(info(&format!("{msgs} new messages for {me} · auto {}", if auto { "on" } else { "off" })));
+        // Who they are for: each message says it (with its channel, in several channels).
+        let mut whom: Vec<String> = Vec::new();
+        for i in items.iter().filter(|i| vs(i, "kind") == "msg" && !vs(i, "me").is_empty()) {
+            let n = output::name(vs(i, "me"), i);
+            if !whom.contains(&n) {
+                whom.push(n);
+            }
+        }
+        let whom = if whom.is_empty() { me.to_string() } else { whom.join(", ") };
+        lines.push(info(&format!("{msgs} new messages for {whom} · auto {}", if auto { "on" } else { "off" })));
     }
     lines.extend(items.iter().map(|i| output::item(i, me)));
     if late > 0 {
@@ -1043,12 +1112,21 @@ fn cmd_history(pos: &[String], opts: &Opts) {
     let n = opts.get("n").cloned().unwrap_or_default();
     let with = pos.first().cloned().unwrap_or_default();
     let r = ok(call("GET", &q("/history", &[("conv", &conv), ("with", &with), ("n", &n)]), None, 10000));
-    let list = arr(&r, "messages");
-    if list.is_empty() {
+    // A conversation in several channels sees each of them, under its denden and channel.
+    let several = r.get("channels").is_some();
+    let groups = if several { arr(&r, "channels") } else { vec![r] };
+    let mut lines = Vec::new();
+    for g in groups {
+        let list = arr(&g, "messages");
+        let me = vs(&g, "denden").to_string();
+        if several && !list.is_empty() {
+            lines.push(info(&format!("{me} in {}", vs(&g, "label"))));
+        }
+        lines.extend(list.iter().map(|m| if vs(m, "dir") == "out" { output::sent(m) } else { output::item(m, &me) }));
+    }
+    if lines.is_empty() {
         return say(info("No messages yet"));
     }
-    let me = vs(&r, "denden").to_string();
-    let lines: Vec<String> = list.iter().map(|m| if vs(m, "dir") == "out" { output::sent(m) } else { output::item(m, &me) }).collect();
     lines.into_iter().for_each(say);
 }
 
@@ -1070,7 +1148,7 @@ fn cmd_auto(pos: &[String], opts: &Opts) {
     let h = here(opts);
     let on = on_off(pos, "usage: /denden:im auto on|off");
     let r = set(&h, json!({ "auto": on }));
-    let d = vs(&r, "denden");
+    let d = subject(&r, true);
     say(info(&if on { format!("{d} now handles requests without waiting for your go-ahead") } else { format!("{d} asks you before acting on a request") }));
 }
 
@@ -1079,11 +1157,12 @@ fn cmd_auto(pos: &[String], opts: &Opts) {
 fn cmd_pause(on: bool, opts: &Opts) {
     let h = here(opts);
     let r = set(&h, json!({ "paused": on }));
-    let d = vs(&r, "denden");
+    let d = subject(&r, true);
+    let unread: u64 = channels(&r).iter().map(|c| vu(c, "unread")).sum();
     if on {
         say(info(&format!("{d} is paused: not listening, no wake-ups · messages wait and come with your next message here · /denden:im resume to listen again")));
     } else {
-        say(info(&format!("{d} is listening again · {} unread", vu(&r, "unread"))));
+        say(info(&format!("{d} is listening again · {unread} unread")));
     }
 }
 
@@ -1095,7 +1174,7 @@ fn cmd_wakes(pos: &[String], opts: &Opts) {
         None => fail("usage: /denden:im wakes <n>|off"),
     };
     let r = set(&h, json!({ "wakes": n }));
-    let d = vs(&r, "denden");
+    let d = subject(&r, false);
     say(info(&if n == 0 { format!("No wake-up limit for {d}") } else { format!("Up to {n} wake-ups per hour for {d}") }));
 }
 
@@ -1103,7 +1182,13 @@ fn cmd_role(pos: &[String], opts: &Opts) {
     let h = here(opts);
     let role = pos.join(" ").trim().trim_matches('"').to_string();
     let r = set(&h, json!({ "role": role }));
-    say(info(&if role.is_empty() { format!("Role of {} removed", vs(&r, "denden")) } else { format!("Role of {}: {}", vs(&r, "denden"), vs(&r, "role")) }));
+    // The role is written on each denden of the conversation.
+    let each = channels(&r);
+    let d = match each.len() {
+        0 | 1 => vs(&r, "denden").to_string(),
+        _ => and_list(&each.iter().map(|c| format!("{}@{}", vs(c, "denden"), vs(c, "label"))).collect::<Vec<_>>()),
+    };
+    say(info(&if role.is_empty() { format!("Role of {d} removed") } else { format!("Role of {d}: {}", vs(&r, "role")) }));
 }
 
 fn cmd_keepalive(pos: &[String], _opts: &Opts) {
@@ -1113,10 +1198,22 @@ fn cmd_keepalive(pos: &[String], _opts: &Opts) {
     say(info(&if on { format!("The daemon of {m} stays up even without an attached conversation") } else { format!("The daemon of {m} stops when no conversation listens any more") }));
 }
 
-fn cmd_detach(_pos: &[String], opts: &Opts) {
+/// detach [<channel>] [--all]: from its channel; in several channels, from the one named, or
+/// from all of them. With several and none named, the user says which.
+fn cmd_detach(pos: &[String], opts: &Opts) {
     let h = here(opts);
-    let r = ok(call("POST", "/detach", Some(&json!({ "conv": need_conv(&h) })), 10000));
-    say(info(&format!("This conversation is no longer attached to {} · its messages wait for the next conversation that takes it", vs(&r, "denden"))));
+    let label = pos.first().map(|l| l.to_lowercase()).unwrap_or_default();
+    let r = call("POST", "/detach", Some(&json!({ "conv": need_conv(&h), "label": label, "all": flag(opts, "all") })), 10000);
+    if vs(&r, "need") == "channel" {
+        ask_user(vs(&r, "error"));
+    }
+    let r = ok(r);
+    if !truthy(r.get("multi")) {
+        return say(info(&format!("This conversation is no longer attached to {} · its messages wait for the next conversation that takes it", vs(&r, "denden"))));
+    }
+    let left: Vec<String> = arr(&r, "left").iter().map(|l| format!("{}@{}", vs(l, "denden"), vs(l, "label"))).collect();
+    let rest = if left.len() == 1 { "its messages wait for the next conversation that takes it" } else { "their messages wait for the next conversations that take them" };
+    say(info(&format!("This conversation is no longer attached to {} · {rest}", and_list(&left))));
 }
 
 fn cmd_delete(pos: &[String], opts: &Opts) {
@@ -1139,7 +1236,13 @@ fn cmd_block(pos: &[String], opts: &Opts, on: bool) {
 fn cmd_leave(pos: &[String], opts: &Opts) {
     let h = here(opts);
     let label = pos.first().cloned().unwrap_or_default();
-    let target = if label.is_empty() { ok(call("GET", &q("/status", &[("conv", h.conv.as_deref().unwrap_or(""))]), None, 10000))["conv"]["label"].as_str().unwrap_or("").to_string() } else { label };
+    let target = if label.is_empty() {
+        // The conversation's channel, when it has one only.
+        let c = ok(call("GET", &q("/status", &[("conv", h.conv.as_deref().unwrap_or(""))]), None, 10000))["conv"].clone();
+        Some(vs(&c, "label").to_string()).filter(|_| channels(&c).len() == 1).unwrap_or_default()
+    } else {
+        label.to_lowercase()
+    };
     if target.is_empty() {
         fail("usage: /denden:im leave <channel>");
     }
@@ -1246,7 +1349,7 @@ fn cmd_watch(_pos: &[String], opts: &Opts) {
                         std::process::exit(0);
                     }
                     if let Some(seq) = it.get("seq").and_then(Value::as_u64) {
-                        let _ = call_up("POST", "/read", Some(&json!({ "conv": conv, "seqs": [seq] })), 5000);
+                        let _ = call_up("POST", "/read", Some(&json!({ "conv": conv, "seqs": [seq], "chan": vs(&it, "chan") })), 5000);
                     }
                     if once {
                         LAST.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
@@ -1357,7 +1460,7 @@ fn cmd_hook_stop() -> ! {
 
 fn parse_args(argv: &[String]) -> (Opts, Vec<String>) {
     const WITH_VALUE: [&str; 7] = ["as", "timeout", "n", "file", "session", "label", "for"];
-    const FLAGS: [&str; 8] = ["json", "peek", "force", "print", "help", "no-browser", "move", "once"];
+    const FLAGS: [&str; 9] = ["json", "peek", "force", "print", "help", "no-browser", "move", "once", "all"];
     let mut opts = Opts::new();
     let mut pos = Vec::new();
     let mut i = 0;
@@ -1494,6 +1597,50 @@ mod tests {
         let mut with = Opts::new();
         with.insert("as".into(), "@front".into());
         assert_eq!(channel_and_name(&strs(&["vibedoc-chan"]), &with), ("vibedoc-chan".into(), "front".into()));
+    }
+
+    #[test]
+    fn a_conversation_in_several_channels() {
+        let st = json!({
+            "attached": true, "denden": "coord", "label": "vibedoc-chan", "auto": false, "paused": false, "online": ["a"], "unread": 0,
+            "channels": [
+                { "denden": "coord", "label": "vibedoc-chan", "online": ["a", "b"], "unread": 0 },
+                { "denden": "ops", "label": "infra-chan", "online": ["db"], "unread": 1 },
+            ],
+        });
+        let lines: Vec<String> = channels(&st).iter().map(|ch| status_line(&st, ch)).collect();
+        assert_eq!(lines, vec!["coord in vibedoc-chan · auto off · 2 online · 0 unread", "ops in infra-chan · auto off · 1 online · 1 unread"]);
+        assert_eq!(subject(&st, true), "This conversation");
+        // One channel: its denden, as before.
+        let one = json!({ "attached": true, "denden": "coord", "label": "vibedoc-chan", "auto": true, "online": [], "unread": 2, "channels": [{ "denden": "coord", "label": "vibedoc-chan", "online": [], "unread": 2 }] });
+        assert_eq!(channels(&one).iter().map(|ch| status_line(&one, ch)).collect::<Vec<_>>(), vec!["coord in vibedoc-chan · auto on · 0 online · 2 unread"]);
+        assert_eq!(subject(&one, true), "coord");
+        // A join from a conversation already in a channel adds one, and says how to leave one.
+        let r = json!({ "denden": "ops", "label": "infra-chan", "online": ["db", "cache"], "unread": 0, "moved": null, "also": true, "channels": st["channels"] });
+        assert_eq!(
+            attached_lines(&r, false),
+            vec![
+                "> 🐌» (( This conversation is also ops in infra-chan · online: db, cache ))",
+                "> 🐌» (( It is now in 2 channels: vibedoc-chan and infra-chan · to leave one: /denden:im detach <channel> ))",
+            ]
+        );
+        // The first channel of a conversation: one line, as before.
+        let r = json!({ "denden": "coord", "label": "vibedoc-chan", "online": [], "unread": 0, "moved": null, "also": false, "channels": one["channels"] });
+        assert_eq!(attached_lines(&r, false), vec!["> 🐌» (( This conversation is coord in vibedoc-chan · nobody else online yet ))"]);
+        let sent = json!({ "to": ["back"], "chan": "vibedoc-chan", "multi": true, "re": null, "queued": [{ "machine": "srv", "names": ["back"] }] });
+        assert_eq!(sent_lines(&sent, "Freeze"), vec!["> 🐌» (( → back@vibedoc-chan : Freeze ))", "> 🐌» (( back@vibedoc-chan offline: queued, delivered when it comes back (up to 7 days) ))"]);
+        let all = json!({ "to": "all", "count": 3, "chan": "infra-chan", "multi": true, "re": null });
+        assert_eq!(sent_lines(&all, "Freeze"), vec!["> 🐌» (( → all@infra-chan (3 denden) : Freeze ))"]);
+        let plain = json!({ "to": "all", "count": 3, "chan": "infra-chan", "re": null });
+        assert_eq!(sent_lines(&plain, "Freeze"), vec!["> 🐌» (( → all (3 denden) : Freeze ))"]);
+        // Several messages at once: who they are for.
+        let items = vec![
+            json!({ "kind": "msg", "id": "a", "from": "back", "to": ["coord"], "text": "x", "me": "coord", "chan": "vibedoc-chan", "multi": true }),
+            json!({ "kind": "msg", "id": "b", "from": "db", "to": ["ops"], "text": "y", "me": "ops", "chan": "infra-chan", "multi": true }),
+        ];
+        let lines = handover_lines(&items, "coord", false);
+        assert_eq!(lines[0], "> 🐌» (( 2 new messages for coord@vibedoc-chan, ops@infra-chan · auto off ))");
+        assert_eq!(lines[2], "> 🐌» (( db@infra-chan : y ))");
     }
 
     #[test]
