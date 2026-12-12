@@ -166,7 +166,7 @@ pub struct NameCert {
     pub k: String,
     pub t: u64,
     pub u: u64,
-    /// The application of the conversation it is attached to ("claude", "codex"), if any.
+    /// The application of the conversation it is attached to ("claude", "codex", "agy"), if any.
     pub app: String,
     pub role: String,
     /// Attached to a conversation.

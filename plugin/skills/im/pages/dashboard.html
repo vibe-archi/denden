@@ -227,7 +227,7 @@ time { margin-left: auto; font-size: 11.5px; color: var(--faint); font-variant-n
   const opened = new Set()
   const drawn = {}
 
-  const APPS = { claude: 'Claude Code', codex: 'Codex' }
+  const APPS = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' }
   const appName = (a) => APPS[a] || a
   const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`
   const folder = (p) => (p || '').split(/[\\/]/).filter(Boolean).pop() || ''

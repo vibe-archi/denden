@@ -22,9 +22,13 @@ fn tilde(p: &Path) -> String {
     }
 }
 
-/// Which agent runs this command: Claude Code sets CLAUDECODE; Codex sets CODEX_* variables
-/// (CODEX_HOME and CODEX_MANAGED_* also exist outside Codex, so they do not count).
+/// Which agent runs this command: Antigravity gives its conversation to the commands it runs;
+/// Claude Code sets CLAUDECODE; Codex sets CODEX_* variables (CODEX_HOME and CODEX_MANAGED_* also
+/// exist outside Codex, so they do not count).
 pub fn detect_host() -> Option<&'static str> {
+    if std::env::var_os("ANTIGRAVITY_CONVERSATION_ID").is_some_and(|v| !v.is_empty()) {
+        return Some("agy");
+    }
     if std::env::var_os("CLAUDECODE").is_some_and(|v| !v.is_empty()) {
         return Some("claude");
     }
@@ -171,6 +175,40 @@ fn codex_report(cmd: &str) -> Option<Value> {
     Some(json!({ "id": "codex", "name": "Codex", "where": tilde(&dir), "items": items }))
 }
 
+/// Antigravity: the plugin and its hooks, as `agy plugin install` leaves them.
+fn agy_report(cmd: &str) -> Option<Value> {
+    let config = home_dir().join(".gemini").join("config");
+    if !config.exists() {
+        return None;
+    }
+    let plugin = config.join("plugins").join("denden");
+    let hooks = [read_text(&plugin.join("hooks.json")), read_text(&config.join("hooks.json"))].join("
+");
+    let installed = plugin.join("skills").join("im").join("SKILL.md").is_file();
+    let hooked = hooks.contains("hook-agy");
+    let gf = tilde(&config.join("hooks.json"));
+    let h = tilde(&home());
+    let items = vec![
+        if installed {
+            item("ok", "the denden plugin is installed for Antigravity".into(), None)
+        } else {
+            item("missing", "the denden plugin is not installed for Antigravity".into(), Some("install it (see the README)".into()))
+        },
+        if hooked {
+            item("ok", "an invitation code pasted in the chat is refused before the AI sees it, and messages are handed over at the start and at the end of a turn".into(), None)
+        } else {
+            item(
+                "missing",
+                "an invitation code pasted in the chat would reach the AI, and messages are only read on request".into(),
+                Some(format!("install the denden plugin again (see the README), or add PreInvocation and Stop hooks in {gf} running: {cmd} hook-agy")),
+            )
+        },
+        item("note", "an idle Antigravity conversation is not woken: its messages wait for your next message there".into(), None),
+        item("note", format!("denden commands need the network and {h}, which Antigravity's terminal sandbox blocks when it is on"), Some(format!("approve running {cmd} outside the sandbox when Antigravity asks; keep the sandbox for everything else"))),
+    ];
+    Some(json!({ "id": "agy", "name": "Antigravity", "where": tilde(&config), "items": items }))
+}
+
 /// The codex binary that queues wake-ups, and whether its `queue` command answers.
 fn codex_item() -> Value {
     match crate::codex::find_codex() {
@@ -241,7 +279,7 @@ pub fn security_report() -> Value {
     let exe = std::env::current_exe().map(|p| p.display().to_string().replace('\\', "/")).unwrap_or_else(|_| "denden".into());
     let cmd = format!("\"{exe}\"");
     let host = detect_host();
-    let mut sections: Vec<Value> = [claude_report(&cmd), codex_report(&cmd)].into_iter().flatten().collect();
+    let mut sections: Vec<Value> = [claude_report(&cmd), codex_report(&cmd), agy_report(&cmd)].into_iter().flatten().collect();
     sections.sort_by_key(|s| s.get("id").and_then(Value::as_str) != host);
     sections.push(machine_report(true));
     json!({ "host": host, "sections": sections, "limits": LIMITS })

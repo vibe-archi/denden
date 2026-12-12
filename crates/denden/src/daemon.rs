@@ -1186,8 +1186,10 @@ fn who_in(st: &State, cid: &str, me_d: Option<String>) -> Value {
                 match st.convs.holder(cid, &n.n) {
                     Some(h) if h.paused && unread > 0 => format!("paused, {unread} unread"),
                     Some(h) if h.paused => "paused".into(),
-                    Some(h) if h.app() == "claude" && !st.listening(&h.key) && unread > 0 => format!("idle, {unread} unread"),
-                    Some(h) if h.app() == "claude" && !st.listening(&h.key) => "idle".into(),
+                    // Codex is woken by notices; the others hear only while a listener runs
+                    // (Antigravity has none: it gets its messages at its next turn).
+                    Some(h) if h.app() != "codex" && !st.listening(&h.key) && unread > 0 => format!("idle, {unread} unread"),
+                    Some(h) if h.app() != "codex" && !st.listening(&h.key) => "idle".into(),
                     _ if unread > 0 => format!("online, {unread} unread"),
                     _ => "online".into(),
                 }
@@ -1392,7 +1394,8 @@ async fn leave(shared: &Shared, b: &Value) -> Value {
     json!({ "ok": true })
 }
 
-/// A hook from Claude (UserPromptSubmit) or Codex (UserPromptSubmit, Stop). It speaks for the
+/// A hook from Claude (UserPromptSubmit), Codex (UserPromptSubmit, Stop) or Antigravity (its
+/// PreInvocation and Stop, sent here under the same two names). It speaks for the
 /// conversation that holds a denden, or for nothing: Codex also runs hooks in threads it spawns
 /// (a guardian review during a turn of the conversation, which is then busy).
 fn hook(st: &mut State, b: &Value) -> Value {
@@ -1607,6 +1610,7 @@ fn ui_state(st: &State, after: &HashMap<String, u64>) -> Value {
                             // How it hears, for the page's tooltip.
                             let how = match cv.app() {
                                 "codex" => "woken by notices",
+                                "agy" => "hooks, at its next turn",
                                 _ if st.watchers.iter().any(|w| w.conv == cv.key && !w.once) => "Monitor",
                                 _ => "silent mode",
                             };

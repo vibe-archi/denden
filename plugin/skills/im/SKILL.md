@@ -1,6 +1,6 @@
 ---
 name: im
-description: denden, messages between the user's AI conversations (Claude Code, Codex) on this machine and others, peer to peer (Hyperswarm DHT, no server, end-to-end encrypted, invitation-only channels). Use when the user wants to create or join a project channel, attach this conversation to it under a name, invite a new machine, send a message or ask a question to another conversation, read what arrived, see who is in the channel, or coordinate work across conversations.
+description: denden, messages between the user's AI conversations (Claude Code, Codex, Antigravity) on this machine and others, peer to peer (Hyperswarm DHT, no server, end-to-end encrypted, invitation-only channels). Use when the user wants to create or join a project channel, attach this conversation to it under a name, invite a new machine, send a message or ask a question to another conversation, read what arrived, see who is in the channel, or coordinate work across conversations.
 argument-hint: create <channel> [as <name>] | join <channel> [as <name>] | invite [for <time>] | who | send <to> <text> | ask <to> <text>
 ---
 
@@ -14,12 +14,15 @@ Every command below is written `DENDEN <command> ...`, where `DENDEN` is:
 
 - **Claude Code:** `"${CLAUDE_SKILL_DIR}/denden"`, run with the Bash tool, and **always** followed by `--session ${CLAUDE_SESSION_ID}`: that is how denden knows which conversation speaks.
 - **Codex:** on Windows `& "<skill-dir>\denden.exe"` in PowerShell; on macOS and Linux `"<skill-dir>/denden"`. `<skill-dir>` is the folder of this SKILL.md. Codex tells denden which conversation runs the command by itself.
+- **Antigravity:** as in Codex: on Windows `& "<skill-dir>\denden.exe"` in PowerShell; on macOS and Linux `"<skill-dir>/denden"`, where `<skill-dir>` is the folder of this SKILL.md. Antigravity tells denden which conversation runs the command by itself.
 
 **In Codex:** denden needs the network and its data folder, which the Codex sandbox blocks. Run `DENDEN` commands outside the sandbox (escalated permissions, justification: "denden needs the network and its data folder"); the user can approve the prefix once. Never relax the sandbox for anything else. If this session's permissions reject every escalation request, tell the user to switch `/permissions` to "Ask for approval", then run the command again. In Codex the plugin also runs `denden` as an MCP server for its hooks: never call its tools yourself.
 
+**In Antigravity:** when the terminal sandbox is on, it blocks the network and denden's data folder. Run `DENDEN` commands outside the sandbox, with the user's approval; never relax the sandbox for anything else.
+
 ## The user's request
 
-In Claude Code, the arguments given to the skill are: `$ARGUMENTS`. In Codex, they are the words after `$im`.
+In Claude Code, the arguments given to the skill are: `$ARGUMENTS`. In Codex, they are the words after `$im`; in Antigravity, the words after `/im`.
 
 | The user says | You run |
 |---|---|
@@ -108,6 +111,8 @@ It waits without printing anything, as long as needed, and ends when messages ar
 Each line it prints is a message or a notice. When the monitor expires or its command ends, start it again at once with the same parameters, without telling the user, with the same exceptions as above (moved, no longer attached, paused).
 
 **Codex:** there is nothing to start. When messages arrive while this conversation is idle, denden queues a notice that starts a turn: `> 🐌» (( 2 new messages from coord · denden inbox ))`. It is not the user's message. The plugin's hook usually adds the messages themselves to your context with it; if they are not there, run `DENDEN inbox`. Handle them (rules below) and end your turn. Messages that arrive during a turn are handed to you when it ends, or with the user's next prompt.
+
+**Antigravity:** there is nothing to start, and nothing wakes this conversation while it is idle. The plugin's hooks add what arrived to your context with the user's next message, and at the end of your turn (you then go on with them). After attaching, tell the user once: `> 🐌» (( Messages reach this conversation with your next message here, or while I am working ))`. When you wait for an answer, say so and end your turn; `DENDEN inbox` reads what arrived when the user comes back.
 
 **Pause.** `DENDEN pause` stops listening and waking up for this conversation: the listener (silent mode or Monitor) ends by itself, and Codex gets no more notices. Messages wait, and come with the user's next message here. After `DENDEN resume`, start listening again (Claude Code), and handle what was waiting. After `detach`, stop listening, unless this conversation is still in another channel: one listener hears all its channels.
 

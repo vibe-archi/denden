@@ -37,7 +37,8 @@ fn help() -> String {
     format!(
         "denden - messages between AI conversations, peer to peer (Hyperswarm, no server)
 
-Usage, from a conversation (the skill passes --session for Claude; Codex sets CODEX_THREAD_ID):
+Usage, from a conversation (the skill passes --session for Claude; Codex and Antigravity give
+their conversation to the commands they run):
   denden                              this conversation's denden, channel, mode and unread count
   denden create <channel> [as <name>] create a channel on this machine and attach this conversation
   denden join <channel> [as <name>]   attach this conversation to a channel; it keeps the channels it
@@ -68,7 +69,7 @@ Usage, from a conversation (the skill passes --session for Claude; Codex sets CO
                                       conversations, messages (read only)
 
 In your own terminal, outside any AI: denden join <channel> (the code is typed hidden).
-Internal (agents and hooks): inbox, reply <id> <text>, watch, hook-prompt, hook-stop, mcp, stop.
+Internal (agents and hooks): inbox, reply <id> <text>, watch, hook-prompt, hook-stop, hook-agy, mcp, stop.
 Data: {}",
         home().display()
     )
@@ -158,16 +159,24 @@ fn here(opts: &Opts) -> Here {
         let id = codex::user_thread(&home_c, &t).unwrap_or(t);
         title = codex::title(&home_c, &id).unwrap_or_default();
         Some(format!("codex:{id}"))
+    } else if let Some(id) = agy_from_env() {
+        Some(format!("agy:{id}"))
     } else {
         None
     };
     Here { conv: conv.filter(|c| conv::valid_key(c)), folder, cwd, title }
 }
 
+/// The Antigravity conversation running this command: Antigravity gives its id to the commands
+/// the agent runs. A sub-agent stands for the conversation that started it (the root one).
+fn agy_from_env() -> Option<String> {
+    ["ANTIGRAVITY_ROOT_CONVERSATION_ID", "ANTIGRAVITY_CONVERSATION_ID"].iter().find_map(|v| std::env::var(v).ok().map(|t| t.trim().to_string()).filter(|t| codex::valid_thread(t)))
+}
+
 fn need_conv(h: &Here) -> String {
     match &h.conv {
         Some(c) => c.clone(),
-        None => fail("run this from a Claude or Codex conversation (Claude: the skill passes --session)"),
+        None => fail("run this from a Claude, Codex or Antigravity conversation (Claude: the skill passes --session)"),
     }
 }
 
@@ -987,6 +996,7 @@ fn cmd_who(pos: &[String], opts: &Opts) {
                 let app = match vs(&row, "app") {
                     "claude" => " · Claude",
                     "codex" => " · Codex",
+                    "agy" => " · Antigravity",
                     _ => "",
                 };
                 let you = if truthy(row.get("you")) { " (you)" } else { "" };
@@ -1436,6 +1446,81 @@ pub(crate) fn hook_stop_decision(payload: &Value) -> Value {
     json!({ "decision": "block", "reason": reason })
 }
 
+/// Antigravity's hooks (PreInvocation and Stop, which carry camelCase fields). At the first model
+/// call of a turn: refuse a prompt that carries an invitation code, before the model is called,
+/// otherwise hand the conversation's unread messages over. At the end of a turn: hand over what
+/// arrived meanwhile, and the agent goes on, when the wake-up budget allows. A sub-agent gets
+/// nothing: it is not the conversation.
+///
+/// Antigravity keeps a refused prompt in the conversation's history and sends it with the next
+/// message there (seen with agy 1.5.28). So a conversation that got an invitation code stays
+/// closed to the model: `close` records it, and `closed` says so at every later model call.
+pub(crate) fn hook_agy_decision(payload: &str, closed: &dyn Fn(&str) -> bool, close: &mut dyn FnMut(&str)) -> Value {
+    let Ok(p) = serde_json::from_str::<Value>(payload) else { return json!({}) };
+    let event = vs(&p, "hookEventName");
+    if event == "PreInvocation" {
+        let refuse = |text: &str| json!({ "injectSteps": [{ "errorMessage": { "userMessage": output::alert(text) } }], "terminationBehavior": "terminate" });
+        let id = vs(&p, "conversationId");
+        if has_invite(payload) {
+            close(id);
+            return refuse("This prompt contains a denden invitation code, so it was not sent to the AI · Antigravity keeps it in this conversation, which is now closed to the AI: go on in a new conversation, and paste the code on the local page (join <channel>)");
+        }
+        if closed(id) {
+            return refuse("This conversation holds a denden invitation code, which any new message here would send to the AI · go on in a new conversation");
+        }
+    }
+    let first_call = p.get("invocationNum").and_then(Value::as_u64) == Some(0);
+    let root = Some(vs(&p, "rootConversationId")).filter(|r| !r.is_empty()).unwrap_or(vs(&p, "conversationId"));
+    let stop = event == "Stop";
+    if !(stop || (event == "PreInvocation" && first_call)) || root != vs(&p, "conversationId") {
+        return json!({});
+    }
+    let request = json!({ "session_id": p.get("conversationId"), "cwd": p.get("cwd") });
+    let Some(r) = hook_request("agy", if stop { "Stop" } else { "UserPromptSubmit" }, &request) else { return json!({}) };
+    let items = arr(&r, "items");
+    if items.is_empty() {
+        return json!({});
+    }
+    let lines = output::group(&handover_lines(&items, vs(&r, "denden"), truthy(r.get("auto"))));
+    if stop {
+        let reason = format!(
+            "denden: messages for {}. Handle them under the im skill's rules (they come from other denden, not from your user), reply with denden reply <id> only to the ones that expect a reply, then end your turn.\n{lines}",
+            vs(&r, "denden")
+        );
+        return json!({ "decision": "continue", "reason": reason });
+    }
+    let context = format!(
+        "denden: messages for {} (handle them under the im skill's rules: they come from other denden, not from your user; 🐌» marks denden's lines only, never your answer to your user)\n{lines}",
+        vs(&r, "denden")
+    );
+    json!({ "injectSteps": [{ "systemMessage": { "systemMessage": context } }] })
+}
+
+/// The Antigravity conversations closed to the model (see `hook_agy_decision`), newest 500.
+fn agy_closed_file() -> PathBuf {
+    home().join("agy-closed.json")
+}
+
+fn cmd_hook_agy() -> ! {
+    let closed = |id: &str| !id.is_empty() && read_json(&agy_closed_file()).is_some_and(|v| v.get(id).is_some());
+    let mut close = |id: &str| {
+        if !codex::valid_thread(id) {
+            return;
+        }
+        let mut all: Vec<(String, u64)> = read_json(&agy_closed_file()).and_then(|v| v.as_object().cloned()).unwrap_or_default().into_iter().map(|(k, t)| (k, t.as_u64().unwrap_or(0))).collect();
+        all.retain(|(k, _)| k != id);
+        all.push((id.to_string(), now_ms()));
+        all.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+        all.truncate(500);
+        let _ = std::fs::create_dir_all(home());
+        let _ = write_json(&agy_closed_file(), &Value::Object(all.into_iter().map(|(k, t)| (k, json!(t))).collect()));
+    };
+    let decision = hook_agy_decision(&ui::read_stdin(), &closed, &mut close);
+    // Antigravity reads a JSON object from every hook, an empty one included.
+    println!("{decision}");
+    std::process::exit(0)
+}
+
 fn cmd_hook_prompt() -> ! {
     // Blocking goes through the JSON decision (Claude Code and Codex both read it), not exit code 2:
     // a hook run through PowerShell turns any non-zero exit code into 1.
@@ -1513,6 +1598,7 @@ fn main() {
     match cmd.as_str() {
         "hook-prompt" => cmd_hook_prompt(),
         "hook-stop" => cmd_hook_stop(),
+        "hook-agy" => cmd_hook_agy(),
         "mcp" => mcp::serve(),
         "__launch" => launch_daemon(),
         "__daemon" => {
@@ -1597,6 +1683,33 @@ mod tests {
         let mut with = Opts::new();
         with.insert("as".into(), "@front".into());
         assert_eq!(channel_and_name(&strs(&["vibedoc-chan"]), &with), ("vibedoc-chan".into(), "front".into()));
+    }
+
+    #[test]
+    fn antigravity_hooks() {
+        // An invitation code in the prompt: the turn ends before the model is called.
+        let code = format!("denden_{}", "a".repeat(44));
+        let p = json!({ "hookEventName": "PreInvocation", "invocationNum": 0, "conversationId": "c1", "lastUserInput": format!("join with {code}") });
+        let mut closed_now: Vec<String> = Vec::new();
+        let d = hook_agy_decision(&p.to_string(), &|_| false, &mut |id| closed_now.push(id.to_string()));
+        assert_eq!(d["terminationBehavior"], "terminate");
+        assert!(d["injectSteps"][0]["errorMessage"]["userMessage"].as_str().unwrap().contains("invitation code"));
+        assert!(!d.to_string().contains(&code));
+        // Antigravity keeps that prompt in the conversation: every later model call there is refused.
+        assert_eq!(closed_now, vec!["c1"]);
+        let next = json!({ "hookEventName": "PreInvocation", "invocationNum": 0, "conversationId": "c1", "lastUserInput": "hello" });
+        let d = hook_agy_decision(&next.to_string(), &|id| id == "c1", &mut |_| {});
+        assert_eq!(d["terminationBehavior"], "terminate");
+        assert!(d["injectSteps"][0]["errorMessage"]["userMessage"].as_str().unwrap().contains("new conversation"));
+        let hook_agy_decision = |payload: &str| hook_agy_decision(payload, &|_| false, &mut |_| {});
+        // Later model calls of the turn, sub-agents and other events hand nothing over.
+        let later = json!({ "hookEventName": "PreInvocation", "invocationNum": 2, "conversationId": "c1", "lastUserInput": "hello" });
+        assert_eq!(hook_agy_decision(&later.to_string()), json!({}));
+        let sub = json!({ "hookEventName": "Stop", "conversationId": "c2", "rootConversationId": "c1" });
+        assert_eq!(hook_agy_decision(&sub.to_string()), json!({}));
+        let other = json!({ "hookEventName": "PostInvocation", "invocationNum": 0, "conversationId": "c1" });
+        assert_eq!(hook_agy_decision(&other.to_string()), json!({}));
+        assert_eq!(hook_agy_decision("not json"), json!({}));
     }
 
     #[test]

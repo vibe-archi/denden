@@ -8,6 +8,7 @@ Points of section 13 of design.md, settled here to move forward. They can still 
 - **Language of the fixed texts: English.** It is the language of the first approved examples (`Received message from bob@project-xx`) and that of a distributed plugin. The AI relays these lines in the user's language, keeping the `> 🐌» (( … ))` shape. The local pages are in English only, like the dashboard.
 - **Outputs on several lines**: a command gathers what it prints for the conversation and writes it at the end as one block, `> 🐌» ((`, one `> ` line each, `> ))` (`output::group`); a single line keeps `> 🐌» (( … ))`, a question comes after the block. Lines that cannot wait (a local page's address, printed before the page waits) go out at once. `who` puts its table in the block; `watch --once` writes its batch as one block. The skill asks the AI to group what it relays the same way.
 - **`DENDEN_AS` goes away.** A conversation is identified by its session: `--session ${CLAUDE_SESSION_ID}` for Claude, `CODEX_THREAD_ID` for Codex.
+- **Antigravity** (design 14, decision 57): the conversation key is `agy:<id>`, from `ANTIGRAVITY_ROOT_CONVERSATION_ID` or `ANTIGRAVITY_CONVERSATION_ID`, which Antigravity sets for the commands its agent runs (and for hooks). One command, `hook-agy`, answers both hooks of the plugin's `hooks.json` and reads the event from `hookEventName`: `PreInvocation` (hands messages over at `invocationNum` 0 as `injectSteps[].systemMessage`; refuses with `errorMessage` and `terminationBehavior: "terminate"`) and `Stop` (`decision: "continue"` with the messages as `reason`). Both reach the daemon as the `UserPromptSubmit` and `Stop` of `/hook`, so the wake-up budget counts them as for Codex. Antigravity keeps a refused prompt in the conversation's history and sends it with the next message (seen with agy 1.5.28): the ids of conversations that got an invitation code are kept in `agy-closed.json` (the newest 500), and every later model call of one is refused. Hooks run through `cmd.exe` on Windows, from the plugin's folder: the command is `"./skills/im/denden" hook-agy`, quoted so that `cmd.exe` resolves `denden.exe`. Nothing wakes an idle Antigravity conversation: its denden shows `idle`, and "next turn" on the dashboard.
 - **Protocol version: 3.** The derivation labels (`agent-im/v2/...`) do not change; what changes is the exchanges, and the opening proof announces `v: 3`. No compatibility with agent-im is sought.
 - **New machine notice**: it goes to every conversation attached to the channel, on the machines that see the newcomer arrive, without waking them. It is handed to them with their next messages.
 - **New role notice**: the same, when a denden's role changes. On its own machine, the conversation that changed it is left out (its command already says it); elsewhere, it comes when a newer name certificate of that denden, from the same machine, carries another role. The role is quoted, control characters turned into spaces.
@@ -25,6 +26,7 @@ Points of section 13 of design.md, settled here to move forward. They can still 
   conversations.json                     conversation -> channel(s), denden, application, mode, budget, paused
   wakes.json                             wake-up state per conversation (budget spent, Codex notice pending)
   settings.json                          keepalive, notices already given once
+  agy-closed.json                        Antigravity conversations closed to the AI (they hold an invitation code)
   channels/<cid>/                        one folder per channel; <cid> = first 16 hex of the channel id
     channel.json                         secret, local label, machine key seed, certificates, invitations
     members.json                         known machines (key -> name, last seen), blocked keys
@@ -36,7 +38,7 @@ Points of section 13 of design.md, settled here to move forward. They can still 
 
 - **One machine key per channel**, so that nobody can link its channels together. Its name is the cleaned host name.
 - **A channel's folder carries its id**, not its label, which is only a local name chosen when joining.
-- **A conversation** is written `claude:<session>` or `codex:<thread>`.
+- **A conversation** is written `claude:<session>`, `codex:<thread>` or `agy:<conversation>` (Antigravity).
 
 ## 3. Protocol (version 3)
 

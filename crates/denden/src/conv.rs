@@ -1,5 +1,6 @@
 // The conversations of this machine and the denden each one is attached to (conversations.json).
-// A conversation is "claude:<session id>" or "codex:<thread id>". A denden is attached to one
+// A conversation is "claude:<session id>", "codex:<thread id>" or "agy:<conversation id>"
+// (Antigravity). A denden is attached to one
 // conversation at most; a conversation holds one denden per channel at most, usually in one
 // channel, in several when its user asked (design 4.14).
 
@@ -121,6 +122,7 @@ impl Conv {
         let app = match self.app() {
             "claude" => "Claude",
             "codex" => "Codex",
+            "agy" => "Antigravity",
             other => other,
         };
         let ago = crate::time::ago(now, self.seen.max(self.at));
@@ -139,7 +141,7 @@ fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
 
 pub fn valid_key(key: &str) -> bool {
     match key.split_once(':') {
-        Some(("claude" | "codex", id)) => !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+        Some(("claude" | "codex" | "agy", id)) => !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
         _ => false,
     }
 }
@@ -306,6 +308,7 @@ mod tests {
     fn keys() {
         assert!(valid_key("claude:5d2e9648-b196-4765-bf7d-d4651a5207c2"));
         assert!(valid_key("codex:019a2b3c-4d5e-7f80-9a1b-2c3d4e5f6a7b"));
+        assert!(valid_key("agy:a8482367-1503-464b-b696-c9a9d7bad351"));
         assert!(!valid_key("claude:"));
         assert!(!valid_key("other:abc"));
         assert!(!valid_key("claude:a b"));

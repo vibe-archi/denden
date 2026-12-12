@@ -14,6 +14,7 @@ on:
     paths:
       - plugin/.claude-plugin/plugin.json
       - plugin/.codex-plugin/plugin.json
+      - plugin/.antigravity-plugin/plugin.json
   workflow_dispatch:
     inputs:
       dry_run:
@@ -49,8 +50,9 @@ jobs:
         run: |
           version=$(jq -r .version plugin/.claude-plugin/plugin.json)
           codex=$(jq -r .version plugin/.codex-plugin/plugin.json)
-          if [ "$version" != "$codex" ] || ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
-            echo "::error::the two plugin manifests must give the same version x.y.z: $version, $codex"
+          agy=$(jq -r .version plugin/.antigravity-plugin/plugin.json)
+          if [ "$version" != "$codex" ] || [ "$version" != "$agy" ] || ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::the three plugin manifests must give the same version x.y.z: $version, $codex, $agy"
             exit 1
           fi
           if [ "$DRY_RUN" != true ] && [ "$REF" != refs/heads/main ]; then
@@ -66,7 +68,7 @@ jobs:
               echo "::notice::v$version is already released: the manifests changed, not the version"
               go=false
             else
-              echo "::error::v$version is already released: raise the version in plugin/.claude-plugin/plugin.json and plugin/.codex-plugin/plugin.json"
+              echo "::error::v$version is already released: raise the version in the three plugin manifests (plugin/.claude-plugin, .codex-plugin, .antigravity-plugin)"
               exit 1
             fi
           fi
@@ -171,7 +173,7 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" << EOF
           denden $VERSION, from main ${GITHUB_SHA::7}.
 
-          - **From GitHub**, the \`release\` branch: \`claude plugin marketplace add $GH_REPO@release\`, \`codex plugin marketplace add $GH_REPO@release\`.
+          - **From GitHub**, the \`release\` branch: \`claude plugin marketplace add $GH_REPO@release\`, \`codex plugin marketplace add $GH_REPO@release\`, \`agy plugin install https://github.com/$GH_REPO/tree/release/plugin\`.
           - **Offline**: \`$name.tar.gz\` (Linux x64) or \`$name.zip\` (Windows x64), checked with \`$name.sha256\`.
 
           Install, update, uninstall: [docs/INSTALL.md](https://github.com/$GH_REPO/blob/v$VERSION/docs/INSTALL.md).

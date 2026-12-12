@@ -4,11 +4,12 @@
 # the docs, the README and the license. main keeps the sources only; the binaries are build outputs there.
 #   claude plugin marketplace add vibe-archi/denden@release
 #   codex plugin marketplace add vibe-archi/denden@release
+#   agy plugin install https://github.com/vibe-archi/denden/tree/release/plugin
 # Run after scripts/build-plugin.sh, with the sources committed, from Git Bash or on Linux (the
 # release workflow, .github/workflows/release.yml, runs it and pushes). It pushes nothing:
 #   git push origin main release v<version>
 # The version comes from plugin/.claude-plugin/plugin.json: Claude Code hands users a new copy only
-# when it changes, so each release needs a new one (in both plugin manifests).
+# when it changes, so each release needs a new one (in the three plugin manifests).
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -27,9 +28,11 @@ head_src=$(git ls-tree -r HEAD -- $SOURCES | git hash-object --stdin)
 
 version_of() { sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' | head -1; }
 version=$(version_of < plugin/.claude-plugin/plugin.json)
-[ "$version" = "$(version_of < plugin/.codex-plugin/plugin.json)" ] || { echo "the two plugin manifests disagree on the version" >&2; exit 1; }
+for m in plugin/.codex-plugin/plugin.json plugin/.antigravity-plugin/plugin.json; do
+  [ "$version" = "$(version_of < "$m")" ] || { echo "the plugin manifests disagree on the version: $m" >&2; exit 1; }
+done
 if git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
-  echo "v$version is already released: raise the version in plugin/.claude-plugin/plugin.json and plugin/.codex-plugin/plugin.json" >&2
+  echo "v$version is already released: raise the version in the three plugin manifests (plugin/.claude-plugin, .codex-plugin, .antigravity-plugin)" >&2
   exit 1
 fi
 
