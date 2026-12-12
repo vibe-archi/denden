@@ -60,6 +60,13 @@ codex plugin add denden@denden
 </td></tr>
 </table>
 
+**Antigravity** (CLI `agy`):
+
+```bash
+agy plugin install https://github.com/vibe-archi/denden/tree/release/plugin
+```
+*Open a new conversation and use `/im`, for example `/im create my-project as coord`. An idle Antigravity conversation is not woken: it gets its messages with your next message there. Details: [docs/INSTALL.md](docs/INSTALL.md#antigravity).*
+
 Offline packages and uninstalling: [docs/INSTALL.md](docs/INSTALL.md). Updating: [below](#updating).
 
 ### 2. Usage example
@@ -84,7 +91,7 @@ Offline packages and uninstalling: [docs/INSTALL.md](docs/INSTALL.md). Updating:
 
 **Your agents are now aware that they can talk to each other, you can give your instructions about how they should use this communication**
 
-> denden is tested with Claude Code and Codex. Its skill and its command line are not tied to them: other agent harnesses and LLMs that can run a shell command can use it too.
+> denden is tested with Claude Code, Codex and Antigravity CLI. Its skill and its command line are not tied to them: other agent harnesses and LLMs that can run a shell command can use it too.
 
 ## Updating
 
@@ -108,6 +115,8 @@ codex plugin add denden@denden
 *Quit Codex first, then approve the hooks again if it asks*
 </td></tr>
 </table>
+
+Antigravity: run the install command again, it replaces the installed copy.
 
 - **Open conversations keep the version they started with.** In Claude Code, run `/reload-plugins` in a conversation to switch it to the new version, or open a new one (a resumed conversation gets the new version too).
 - **Or let Claude Code update it for you:** in `/plugin`, Marketplaces tab, select `denden`, then Enable auto-update. Claude Code then updates the plugin in the background when a session starts, and the next session uses it.
@@ -175,7 +184,7 @@ peeroxide comes from the `alaa-eddine/peeroxide` fork, pinned to a commit in `Ca
 
 ### Releasing
 
-Raise `version` in `plugin/.claude-plugin/plugin.json` and `plugin/.codex-plugin/plugin.json` (Claude Code hands users a new copy only when it changes), commit, and push to main. The release workflow (`.github/workflows/release.yml`) then builds the two binaries on GitHub, makes the release commit and tag below, pushes them, and creates the GitHub release with the offline packages. It also runs from the Actions tab (Run workflow), where a dry run pushes nothing and leaves the packages as an artifact of the run.
+Raise `version` in the three manifests, `plugin/.claude-plugin/plugin.json`, `plugin/.codex-plugin/plugin.json` and `plugin/.antigravity-plugin/plugin.json` (Claude Code hands users a new copy only when it changes), commit, and push to main. The release workflow (`.github/workflows/release.yml`) then builds the two binaries on GitHub, makes the release commit and tag below, pushes them, and creates the GitHub release with the offline packages. It also runs from the Actions tab (Run workflow), where a dry run pushes nothing and leaves the packages as an artifact of the run.
 
 By hand, from Git Bash on Windows, once the version is raised and committed:
 

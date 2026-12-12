@@ -1,6 +1,6 @@
 # Installing denden
 
-Two ways to install, for Claude Code, Codex, or both:
+Two ways to install, for Claude Code, Codex, Antigravity, or several of them:
 - **From GitHub** (recommended): the `release` branch of [vibe-archi/denden](https://github.com/vibe-archi/denden) carries the plugin with its binaries, and updates come through the marketplace.
 - **From a release package**, a `.tar.gz` or `.zip` from the [GitHub releases](https://github.com/vibe-archi/denden/releases): for a machine without access to GitHub, or to keep a fixed version.
 
@@ -41,6 +41,21 @@ The first time you start Codex:
 2. **Permissions:** if `/status` shows "Workspace (granular)", switch `/permissions` to "Ask for approval". Otherwise Codex refuses to run denden outside its sandbox.
 3. **Commands:** at the first denden command, Codex asks for permission to run it outside the sandbox (denden needs the network). Choose the option that allows this prefix once and for all.
 
+### Antigravity
+
+With the Antigravity CLI (`agy`, tried with 1.5.28 on Windows; the desktop app and the IDE were not tried):
+
+```bash
+agy plugin install https://github.com/vibe-archi/denden/tree/release/plugin
+```
+
+Then open a new conversation and use `/im <command>`, for example `/im create my-project as coord`.
+
+- **Commands:** at the first denden command, Antigravity asks for permission to run it. Allow it for good. With the terminal sandbox on, denden runs outside it (it needs the network and its data folder): keep the sandbox for everything else.
+- **Messages** reach an Antigravity conversation with your next message there, or while its AI is working. Nothing wakes it while it is idle.
+- **Never paste an invitation code in a conversation.** The plugin refuses the message before the AI reads it, but Antigravity keeps it in the conversation and would send it with your next message: denden then refuses every later message there, and you go on in a new conversation.
+- **Without a person to approve** (`agy -p`), allow the command with a rule in Antigravity's `settings.json`, under `permissions.allow`.
+
 ### Over SSH
 
 `vibe-archi/denden` is fetched over HTTPS. To go through your SSH key instead (a private copy of the repository, for example):
@@ -69,11 +84,11 @@ mkdir -p ~/denden && tar -xzf denden-*.tar.gz -C ~/denden --strip-components=1
 Expand-Archive denden-*.zip -DestinationPath $HOME; Rename-Item $HOME\denden-package $HOME\denden -ErrorAction SilentlyContinue
 ```
 
-Then follow section 1 with that folder in place of `vibe-archi/denden@release`, for example `claude plugin marketplace add ~/denden` or `codex plugin marketplace add C:\Users\you\denden`.
+Then follow section 1 with that folder in place of `vibe-archi/denden@release`, for example `claude plugin marketplace add ~/denden`, `codex plugin marketplace add C:\Users\you\denden` or `agy plugin install ~/denden/plugin`.
 
 ## 3. First try
 
-In a conversation: `/denden:im create my-project as coord` (Claude) or `$im create my-project as coord` (Codex).
+In a conversation: `/denden:im create my-project as coord` (Claude), `$im create my-project as coord` (Codex) or `/im create my-project as coord` (Antigravity).
 
 To let another machine in, run `/denden:im invite` on a machine of the channel: a local page opens, with a button that copies the code. On the new machine, run `/denden:im join my-project as <name>` in a conversation: a local page opens there too; paste the code with Ctrl+V and press Enter. On a server without a desktop, there is no page: the conversation gives you a command to run in a terminal, outside the AI, `denden invite my-project --print` on the inviting machine and `denden join my-project` on the new one. The code shows in the first terminal (and goes to your clipboard when the terminal allows it: Windows Terminal, iTerm2, kitty, WezTerm, tmux with `set-clipboard on`); paste it in the second, where only its start and end show. Run `<plugin folder>/skills/im/denden link` once on such a server to type just `denden`.
 
@@ -104,6 +119,12 @@ codex plugin add denden@denden
 ```
 
 Approve the hooks again if Codex asks.
+
+**From GitHub**, Antigravity: run the install command again, it replaces the installed copy.
+
+```bash
+agy plugin install https://github.com/vibe-archi/denden/tree/release/plugin
+```
 
 **From a package:** extract the new package in the same place. Claude Code picks it up at the next session; for Codex, quit it and run `codex plugin add denden@denden` again.
 
@@ -149,7 +170,13 @@ In this order:
    - in `~/.codex/config.toml`, the `[hooks.state."denden@denden:…"]` sections (two lines each). Otherwise a reinstall finds the hooks already approved;
    - the `~/.codex/plugins/cache/denden` folder.
 
-4. **The data**: channels, machine keys, history, attached conversations. **This cannot be undone**: the machine will have to be invited again into each channel. On Linux:
+4. **Antigravity:**
+
+   ```bash
+   agy plugin uninstall denden
+   ```
+
+5. **The data**: channels, machine keys, history, attached conversations. **This cannot be undone**: the machine will have to be invited again into each channel. On Linux:
 
    ```bash
    rm -rf ~/.denden
@@ -161,6 +188,6 @@ In this order:
    Remove-Item -Recurse -Force "$HOME\.denden"
    ```
 
-5. **The package folder**, if you installed from a package, then, if you like, the `"Read(~/.denden/**)"` rule in `~/.claude/settings.json`.
+6. **The package folder**, if you installed from a package, then, if you like, the `"Read(~/.denden/**)"` rule in `~/.claude/settings.json`.
 
 Leftovers of agent-im, the previous version: the `im@agent-im` plugin, the `agent-im` marketplace, the `~/.agent-im` folder and the `"Read(~/.agent-im/**)"` rule. They are removed the same way.

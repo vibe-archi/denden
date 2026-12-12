@@ -360,7 +360,7 @@ What does not change:
 
 ## 5. Commands
 
-All of them are used in the conversation, as `/denden:im <command>` (Claude Code) or `$im <command>` (Codex).
+All of them are used in the conversation, as `/denden:im <command>` (Claude Code), `$im <command>` (Codex) or `/im <command>` (Antigravity).
 
 | command | effect |
 |---|---|
@@ -562,8 +562,11 @@ denden/
   plugin/                           the plugin, as installed on the user's machine
     .claude-plugin/plugin.json
     .codex-plugin/plugin.json
-    hooks/
+    .antigravity-plugin/plugin.json
+    hooks/                          the hooks of Claude Code and Codex
+    hooks.json                      the hooks of Antigravity
     codex.mcp.json
+    assets/logo.png
     skills/im/                      SKILL.md, launcher, local page, binaries
   scripts/                          building the binaries, publishing a release, packing the plugin
   tests/e2e/                        end-to-end tests
@@ -634,11 +637,64 @@ The open points of the discussion, and what was chosen (details in [architecture
 5. **Sensitive commands**: `join`, `detach`, `delete`, `leave`, `wakes` and `keepalive` were added (see 7.4).
 6. **The invitation page after the copy**: it shows the next step, then closes after 60 seconds. The join page does the same after a successful join.
 7. **Protocol version**: 3. The derivation labels do not change; the exchanges do. The heartbeat (54) is announced in `hello` rather than by a new version, so that older daemons keep talking with newer ones.
-8. **`DENDEN_AS`**: removed. A conversation is identified by its session: `--session ${CLAUDE_SESSION_ID}` for Claude, `CODEX_THREAD_ID` for Codex.
+8. **`DENDEN_AS`**: removed. A conversation is identified by its session: `--session ${CLAUDE_SESSION_ID}` for Claude, `CODEX_THREAD_ID` for Codex, `ANTIGRAVITY_CONVERSATION_ID` for Antigravity (14).
 9. **Conversation titles**: found for Codex (its session index); a Claude conversation is described by its application, folder and last activity.
 10. **Wake-ups on a server without a desktop**: they work with Claude Code and Codex on the command line, in tmux; tested on a Linux server.
 
 When a decision is up to the user, the CLI does not wait for input: it prints the question as `🐌»  **…**` and exits with code 3. The AI asks the user, then runs the command again with the answer (`as <name>`, `--move`).
+
+## 14. Antigravity
+
+*Decided on 12 December 2026 (57).* Tried for real with Antigravity CLI 1.5.28 on Windows (`agy`), in a throwaway home. The desktop app and the IDE were not tried, nor Linux and macOS.
+
+### 14.1 What the user sees
+
+**Install**, in the user's terminal:
+
+```
+agy plugin install https://github.com/vibe-archi/denden/tree/release/plugin
+```
+
+The same command updates it (it replaces the installed copy). `agy plugin uninstall denden` removes it.
+
+**Use**: `/im <command>`, with the same commands and the same lines as in Claude Code and Codex. A denden held by an Antigravity conversation shows as `laptop-ak · Antigravity` in `who`.
+
+**Receiving** is like Codex without wake-ups:
+- **with the user's next message**: what arrived is handed over before the AI reads the message;
+- **at the end of a turn**: what arrived while the AI was working is handed over before it stops, and it goes on, within the wake-up budget (7.6);
+- **while the conversation is idle**: nothing wakes it. The messages wait for the user's next message there; `who` shows it `idle`, and the dashboard says it gets messages at its next turn. After attaching, the AI says so once:
+
+> 🐌» (( Messages reach this conversation with your next message here, or while I am working ))
+
+**An invitation code pasted in the conversation** is refused before the AI reads it. Antigravity keeps the refused message in the conversation and would send it with the next one, so the conversation is then closed to the AI, for good:
+
+> 🐌» (( ⚠ This prompt contains a denden invitation code, so it was not sent to the AI · Antigravity keeps it in this conversation, which is now closed to the AI: go on in a new conversation, and paste the code on the local page (join <channel>) ))
+
+and at every later message there:
+
+> 🐌» (( ⚠ This conversation holds a denden invitation code, which any new message here would send to the AI · go on in a new conversation ))
+
+**Permissions.** Antigravity asks before it runs the denden command; the user can allow it for good. With the terminal sandbox on, the command runs outside it (it needs the network and denden's data folder), and the sandbox is relaxed for nothing else.
+
+### 14.2 How
+
+- **Which conversation speaks.** Antigravity gives every command the AI runs the id of its conversation (`ANTIGRAVITY_CONVERSATION_ID`), as Codex does: the skill passes nothing. The conversation key is `agy:<id>`. A sub-agent also gets the id of the conversation that started it (`ANTIGRAVITY_ROOT_CONVERSATION_ID`): it speaks as that conversation, and nothing is handed over to a sub-agent.
+- **The plugin** has two more files, beside the ones of Claude Code and Codex: `.antigravity-plugin/plugin.json` (the manifest Antigravity reads first in a folder that also has `.claude-plugin`) and `hooks.json` at the plugin's root. The three manifests carry the same version.
+- **Hooks** are commands (Antigravity has no other kind), run from the plugin's folder: `"./skills/im/denden" hook-agy`. The quotes matter: on Windows the command goes through `cmd.exe`, which then finds `denden.exe`; elsewhere it runs the launcher script.
+  - `PreInvocation` runs before every model call. At the first one of a turn it hands over what arrived, as a system message. At every one it refuses a prompt that holds an invitation code, and any prompt of a conversation closed that way (an error shown to the user; the turn ends before the model is called).
+  - `Stop`: when messages arrived during the turn, it answers `continue` with them. Only the wake-up budget limits how often, so that two conversations can keep answering each other without their users.
+  - A hook that fails does not stop the turn (Antigravity goes on). `check` says whether the plugin and its hooks are installed.
+- **The skill** has an Antigravity entry in "Running the CLI": the binary is in the folder of `SKILL.md`, as for Codex.
+- **Local pages** (invite, join) open in the system browser, or show their address with `--no-browser`.
+
+### 14.3 Not built, and not tried
+
+- **Waking an idle conversation.** `agy -p "<text>" --conversation <id>` continues a conversation from another process. What it does to a conversation that is open in a terminal or in the app was not tried.
+- **The desktop app and the IDE.** They read the same plugins and hooks according to the documentation; whether their commands get `ANTIGRAVITY_CONVERSATION_ID`, and how their sandbox (on by default, no network) treats denden, is to be tried.
+- **Linux and macOS.** The hook command and the launcher were tried on Windows only.
+- **Without a person to ask** (`agy -p`), Antigravity refuses the denden command unless a rule allows it (`permissions.allow` in its `settings.json`).
+- **Reads of denden's data folder.** A `PreToolUse` hook can refuse a tool call, so the plugin could itself refuse reads of `~/.denden` by the AI, which Claude Code leaves to a `deny` rule the user adds. To study.
+- **Gemini CLI.** Its documentation says Antigravity CLI replaced it on 18 June 2026; `agy plugin import gemini` exists. No plugin of its own is planned.
 
 ## Appendix: decision log
 
@@ -696,3 +752,4 @@ When a decision is up to the user, the CLI does not wait for input: it prints th
 | 54 | A machine shown online answers: a heartbeat between daemons (a ping every 10 s, the connection closed after 30 s without an answer, then made again by itself), never stored, shown or waking anyone, only with daemons that announce it; rather than a skill rule that restarts the daemon |
 | 55 | A machine that went offline is found again without restarting the daemon: it is dialled at least every minute (not every 10), and a channel that has reached none of its other machines for 3 minutes starts its network again, then every 10 minutes at most while it stays alone; never while a machine is connected, and the conversations see nothing of it |
 | 56 | A conversation can be attached to several channels, one denden in each: `join` adds a channel and never leaves one (it says how many channels the conversation is in, and that `detach <channel>` leaves one). The daemon finds the channel of a name among the conversation's channels: one match is sent, several are refused with the `name@channel` addresses to choose from, and `all` always needs its channel. A message stays in one channel, every line then shows the channel, and nothing goes from one channel to another unless the user asks. Nothing changes between machines, nor for a conversation in one channel |
+| 57 | An Antigravity plugin (section 14): installed with `agy plugin install` from the release branch, the same skill and lines, the conversation found by the id Antigravity gives each command (`agy:<id>`), messages handed over with the user's next message and at the end of a turn through command hooks. An invitation code is refused at the prompt, and since Antigravity keeps the refused message in the conversation, that conversation is then closed to the AI. No wake-up of an idle conversation, and no plugin for Gemini CLI |

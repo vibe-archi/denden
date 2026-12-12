@@ -1,0 +1,6 @@
+{
+  "denden": {
+    "PreInvocation": [{ "type": "command", "command": "\"./skills/im/denden\" hook-agy", "timeout": 10 }],
+    "Stop": [{ "type": "command", "command": "\"./skills/im/denden\" hook-agy", "timeout": 10 }]
+  }
+}
